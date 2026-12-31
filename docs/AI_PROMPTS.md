@@ -201,8 +201,9 @@
 
 - **问题**：旧 trace 只有事件和耗时，看不出跑的是哪个模型/哪个服务；仓库里所有 `llm_request` 都来自桩模型或测试，面试官会问「真实 DeepSeek 跑过没有、解析失败过几次」。
 - **修复**：`turn_start` 与每条 `llm_request` 增加 `model` 与 `base_url`（来自 LLM 客户端属性，桩模型记类名；不记录 Key/请求头）。新增 `scripts/record_real_run.py`：真实模型跑「计算 + 天气」多步工具链和「待办」场景，第 1 次调用注入一次非 JSON 输出以验证解析纠错，把真实 trace 摘要写入 `docs/REAL_RUN.md`。
-- **诚实说明**：生成本仓库的环境没有可用 Key，且题目明确不要把 Key 提供给 AI，因此 `docs/REAL_RUN.md` 目前是占位说明，需用户在本机 `.env` 配好自己的 Key 后运行脚本生成真实记录；脚本支持 `--dry-run` 离线自检报告生成逻辑（已跑通，不提交 dry-run 结果）。
-- **验证**：`test_trace_records_model_and_base_url` 断言 trace 中 model/base_url 正确且无密钥。
+- **实际执行结果（用户在本地 `.env` 配置自己的 Key 后运行）**：DeepSeek `deepseek-chat`、`https://api.deepseek.com/v1`，两轮均 `completed`；共 7 次 LLM 调用、4 次工具调用（calculator + weather 一次并行调用、todo add/list 分步调用）、2 次 `parse_error`：第 1 次是脚本注入的非 JSON 文本，第 2 次是**真实模型自然失败**（模型直接输出「已添加待办，当前待办列表如下…」自然语言而非 JSON），两者都经 `[protocol_error]` 纠错重答恢复，真实模型纠错成功率 1/1；真实调用 6 次的小样本里自然失败率 1/6（≈16.7%，样本小仅作直观参考）。完整记录见 `docs/REAL_RUN.md`。
+- **额外发现**：真实模型在纠错重答时把 `[protocol_error]` 提示原文附在了 JSON 之后；解析器按平衡括号扫描只取第一个合法 JSON 对象，仍正确解析，说明协议解析的「前后夹杂文字」容错在真实模型上生效。
+- **验证**：`test_trace_records_model_and_base_url` 断言 trace 中 model/base_url 正确且无密钥；脚本支持 `--dry-run` 离线自检报告生成逻辑（已跑通，不提交 dry-run 结果）。
 
 ### 问题 23：异常兜底可能落盘孤立的 `assistant(tool_calls)`（外部锐评指出）
 

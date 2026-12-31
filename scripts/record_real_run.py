@@ -48,6 +48,7 @@ SCENARIO = [
     "请帮我完成两件事：先计算 (12 + 8) * 3 的结果，再查询北京今天的天气，最后把两个结果一起告诉我。",
     "顺便帮我记一条待办：买牛奶，然后查看当前待办列表。",
 ]
+INJECTED_TEXT = "好的，我先分析一下：用户需要计算 (12 + 8) * 3，然后查询北京今天的天气。"
 
 
 class FaultInjectingLLM(LLMClient):
@@ -68,7 +69,7 @@ class FaultInjectingLLM(LLMClient):
         self.calls += 1
         if self.fail_on_call is not None and self.calls == self.fail_on_call:
             self.injected += 1
-            return "好的，我先分析一下：用户需要计算 (12 + 8) * 3，然后查询北京今天的天气。"
+            return INJECTED_TEXT
         return self.inner.chat(messages)
 
 
@@ -152,6 +153,7 @@ def run_scenario(llm: LLMClient, *, dry_run: bool = False) -> dict[str, Any]:
             "turns": turns,
             "events": events,
             "injected_failures": getattr(llm, "injected", 0),
+            "injected_text": INJECTED_TEXT if getattr(llm, "injected", 0) else "",
             "llm_calls": sum(1 for e in events if e["event"] == "llm_returned"),
         }
     finally:
@@ -179,8 +181,21 @@ def build_report(data: dict[str, Any]) -> str:
     lines.append(f"- 生成时间：{data['timestamp']}")
     lines.append(f"- 模型：`{data['model']}` ｜ Base URL：`{data['base_url'] or '（本地桩，无网络）'}`")
     lines.append(f"- 运行环境：Python {data['python']}")
-    lines.append(f"- 总 LLM 调用次数（llm_returned 事件）：{data['llm_calls']}")
-    lines.append(f"- 解析失败次数（parse_error 事件）：{len(parse_errors)}（其中脚本注入模拟失败 {data['injected_failures']} 次）")
+    injected_text = data.get("injected_text") or ""
+    injected_errors = [
+        e for e in parse_errors if injected_text and str(e.get("raw_preview", "")).startswith(injected_text[:20])
+    ]
+    real_errors = [e for e in parse_errors if e not in injected_errors]
+    real_llm_calls = max(data["llm_calls"] - len(injected_errors), 0)
+    lines.append(f"- 总 LLM 调用次数（llm_returned 事件）：{data['llm_calls']}（其中脚本注入模拟输出 {len(injected_errors)} 次）")
+    lines.append(
+        f"- 解析失败次数（parse_error 事件）：{len(parse_errors)}"
+        f"（脚本注入模拟失败 {len(injected_errors)} 次，真实模型自然失败 {len(real_errors)} 次）"
+    )
+    if real_llm_calls:
+        lines.append(
+            f"- 真实模型解析失败率（本次小样本）：{len(real_errors)}/{real_llm_calls} ≈ {len(real_errors) / real_llm_calls:.1%}"
+        )
     lines.append(f"- 工具调用次数：{len(tool_calls)}")
     lines.append("")
     lines.append("## 1. 运行场景与结果")
@@ -213,25 +228,31 @@ def build_report(data: dict[str, Any]) -> str:
     lines.append("")
     if parse_errors:
         for error in parse_errors:
+            tag = "脚本注入" if error in injected_errors else "真实模型自然失败"
             lines.append(
-                f"- `parse_error`（step={error.get('step')}）：{_clip(error.get('error'), 160)}；"
+                f"- `parse_error`（step={error.get('step')}，{tag}）：{_clip(error.get('error'), 160)}；"
                 f"原始输出开头：`{_clip(error.get('raw_preview'), 160)}`"
             )
-        # 找到纠错后模型的重答
-        first_error_ts = parse_errors[0]["ts"]
-        after = [r for r in llm_responses if r["ts"] >= first_error_ts]
-        if after:
-            response = after[0]
-            calls = response.get("tool_calls") or []
-            names = "、".join(c.get("name", "?") for c in calls) or "（直接回答）"
-            lines.append(
-                f"- 纠错后的 `llm_response`（step={response.get('step')}）：action=`{response.get('action')}`，"
-                f"tool_calls={names}；raw_preview：`{_clip(response.get('raw_preview'), 180)}`"
-            )
+            after = [
+                r
+                for r in llm_responses
+                if r.get("trace_id") == error.get("trace_id")
+                and r["ts"] >= error["ts"]
+                and (r.get("step") or 0) > (error.get("step") or 0)
+            ]
+            if after:
+                response = after[0]
+                calls = response.get("tool_calls") or []
+                names = "、".join(c.get("name", "?") for c in calls) or "（直接回答）"
+                lines.append(
+                    f"  - 纠错后的 `llm_response`（step={response.get('step')}）：action=`{response.get('action')}`，"
+                    f"tool_calls={names}；raw_preview：`{_clip(response.get('raw_preview'), 180)}`"
+                )
+        recovered = sum(1 for t in data["turns"] if t["status"] == "completed")
         lines.append(
-            f"- 结论：本次共注入 {data['injected_failures']} 次非 JSON 输出，"
-            f"运行时记录 parse_error {len(parse_errors)} 次，后续 LLM 调用均成功返回可解析协议"
-            f"（最终状态：{', '.join(t['status'] for t in data['turns'])}）。"
+            f"- 结论：本次注入 {len(injected_errors)} 次非 JSON 输出，真实模型自然产生 {len(real_errors)} 次解析失败"
+            f"（真实调用 {real_llm_calls} 次）；共 {len(parse_errors)} 次 parse_error 后均通过 `[protocol_error]` 纠错重答恢复，"
+            f"最终状态：{', '.join(t['status'] for t in data['turns'])}（{recovered}/{len(data['turns'])} 轮 completed）。"
         )
     else:
         lines.append("- 本次运行没有发生解析失败。")
@@ -254,8 +275,12 @@ def build_report(data: dict[str, Any]) -> str:
     lines.append("")
     lines.append("## 6. 说明与边界")
     lines.append("")
-    lines.append("- 多步工具调用与解析纠错均来自上面的真实 trace；**解析失败由脚本注入 1 次模拟**，用于验证纠错链路，")
-    lines.append("  不代表模型的真实失败率。若要统计真实失败率，需要在不注入的情况下多次运行并汇总 `parse_error` 次数。")
+    lines.append(
+        f"- 多步工具调用与解析纠错均来自上面的真实 trace；其中 {len(injected_errors)} 次解析失败由脚本注入模拟，"
+        f"另有 {len(real_errors)} 次为真实模型自然产生（本次样本很小，失败率仅供直观参考；要统计稳定失败率需不注入多次运行）。"
+    )
+    lines.append("- 真实模型自然失败时可能直接输出自然语言而不是 JSON，运行时会回显其输出开头并要求重答；")
+    lines.append("  某些模型在重答时还会把 `[protocol_error]` 提示原文附在 JSON 之后，解析器按平衡括号扫描只取第一个合法 JSON 对象，因此仍能正确解析。")
     lines.append("- 真实模型输出受随机性影响，工具调用可能是单次多工具或分多步完成，本记录如实反映本次运行。")
     lines.append("- 报告中不含任何密钥；API Key 只从本机环境变量 / `.env` 读取。")
     lines.append("")

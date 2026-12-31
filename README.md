@@ -7,7 +7,8 @@
 - 自带脚本化桩模型与离线规则桩，**不配置 API Key 也能完整运行 demo 与全部测试**；
 - 184 个单元测试全部通过，覆盖主循环各分支、异常处理、会话隔离、并发安全、上下文压缩、追问、幂等去重、fuzz 健壮性等；
 - 细节加固：解析器容忍孤立花括号 / 转义引号 / 代码块，兼容推理模型 `reasoning_content`，同一会话并发串行、不同会话互不阻塞，单轮工具结果超预算时软压缩；
-- 工程化能力：工具级超时控制（`ToolSpec.timeout_s`，超时进入 `timed_out` 并回喂 LLM）、JSON / SQLite 双会话存储后端（`--store sqlite`）、可选 LLM 摘要器（`--llm-summary`，失败自动回退抽取式）、计算器结果上限防护。
+- 工程化能力：工具级超时控制（`ToolSpec.timeout_s`，超时进入 `timed_out` 并回喂 LLM）、JSON / SQLite 双会话存储后端（`--store sqlite`）、可选 LLM 摘要器（`--llm-summary`，失败自动回退抽取式）、计算器结果上限防护；
+- **真实模型验证**：已用 DeepSeek `deepseek-chat` 跑通两轮场景（7 次 LLM 调用、4 次工具调用；2 次解析失败 = 1 次脚本注入 + 1 次真实模型自然失败，均经 `[protocol_error]` 纠错恢复），完整 trace 摘要见 [docs/REAL_RUN.md](docs/REAL_RUN.md)。
 
 > 架构设计题（第 4 题：Agent 的幂等性与重试设计）见 [docs/architecture.md](docs/architecture.md)
 > AI Prompt 与问题解决记录见 [docs/AI_PROMPTS.md](docs/AI_PROMPTS.md)
@@ -406,7 +407,7 @@ sequenceDiagram
 - **并发范围**：会话锁只在单进程内生效，跨进程/多实例需要分布式锁或 sticky session。
 - **幂等范围**：账本只存在于当前 turn 的内存中（`turn_ledger`，不写 `session.state`、不落盘），只保证同一 turn 内重复调用去重；跨 turn / 跨进程的严格幂等依赖业务后端幂等键，架构题文档给出了完整方案。
 - **工具超时**：已通过守护线程 + `timeout_s` 实现超时返回 `timed_out=True`，并通过「工具只拿 `session.state` 深拷贝、成功未超时才提交」消除了超时线程并发写会话状态的风险；但 Python 线程无法安全强杀，超时线程仍可能完成外部世界的副作用。因此有副作用的工具必须带业务幂等键，生产环境应把工具放到可取消的子进程/异步任务中，并配合第 4 题的 `UNKNOWN` 状态对账。
-- **真实模型验证**：仓库内单元测试全部离线（ScriptedLLM / mock），不构成「真实模型跑过」的证据；`scripts/record_real_run.py` 会在本机配置 Key 后跑一次真实多步工具调用 + 1 次注入解析纠错，并把 trace 摘要写入 [docs/REAL_RUN.md](docs/REAL_RUN.md)。当前环境没有可用 Key，该文件在运行脚本前只是占位说明（不伪造运行结果）。
+- **真实模型验证**：仓库内单元测试全部离线（ScriptedLLM / mock）；真实调用证据来自 `scripts/record_real_run.py` 生成的 [docs/REAL_RUN.md](docs/REAL_RUN.md)：DeepSeek `deepseek-chat` 两轮场景共 7 次 LLM 调用、4 次工具调用（calculator + weather 并行、todo add + list），发生 2 次解析失败（1 次脚本注入、1 次真实模型直接输出自然语言而非 JSON），均通过 `[protocol_error]` 纠错重答恢复；真实调用 6 次的样本里自然解析失败率 1/6（样本很小，仅作直观参考）。复现命令：`python scripts/record_real_run.py`（需本机 `.env` 配置自己的 Key）。
 - **mock 工具**：`search`、`weather` 为 mock 数据，不访问外网；`read_docs` 读取本地 `docs/kb`。
 - **规则桩不是 LLM**：`RuleBasedLLM` 只在没有配置 API Key 时用于离线演示，真实路径是 `OpenAICompatibleLLM`。
 
