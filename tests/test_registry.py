@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 import unittest
 
 from agent.errors import ToolExecutionError
@@ -15,6 +16,7 @@ from agent.tools import (
     build_default_registry,
     validate_schema,
 )
+from tests.helpers import SlowTool
 
 
 class EchoTool(Tool):
@@ -201,6 +203,23 @@ class RegistryTest(unittest.TestCase):
         self.assertFalse(first.deduped)
         self.assertFalse(second.deduped)
         self.assertNotIn("_idempotency", state)
+
+    def test_tool_timeout_returns_structured_error(self) -> None:
+        self.registry.register(SlowTool())
+        started = time.perf_counter()
+        result = self.registry.execute("slow", {}, ctx())
+        elapsed = time.perf_counter() - started
+
+        self.assertFalse(result.ok)
+        self.assertTrue(result.timed_out)
+        self.assertIn("超时", result.error or "")
+        self.assertIn("slow", result.error or "")
+        self.assertLess(elapsed, 0.4)  # 不会等满工具的 0.5s
+
+    def test_tool_within_timeout_succeeds(self) -> None:
+        result = self.registry.execute("echo", {"text": "ok"}, ctx())
+        self.assertTrue(result.ok)
+        self.assertFalse(result.timed_out)
 
     def test_validate_schema_nested_array(self) -> None:
         schema = {

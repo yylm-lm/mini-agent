@@ -24,6 +24,13 @@ from .models import Message, now_iso
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
+def validate_id(value: str, label: str) -> str:
+    """校验 user_id / session_id：只允许字母、数字、下划线和连字符，长度 1~64（防路径穿越/注入）。"""
+    if not isinstance(value, str) or not _ID_RE.match(value):
+        raise ValueError(f"非法{label}: {value!r}（只允许字母、数字、下划线和连字符，长度 1~64）")
+    return value
+
+
 @dataclass
 class Session:
     id: str
@@ -91,9 +98,7 @@ class SessionStore:
     # ---------- 路径与校验 ----------
     @staticmethod
     def _check_id(value: str, label: str) -> str:
-        if not isinstance(value, str) or not _ID_RE.match(value):
-            raise ValueError(f"非法{label}: {value!r}（只允许字母、数字、下划线和连字符，长度 1~64）")
-        return value
+        return validate_id(value, label)
 
     def _user_dir(self, user_id: str) -> Path:
         return self.root / self._check_id(user_id, "user_id")

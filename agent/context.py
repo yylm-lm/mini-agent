@@ -19,9 +19,11 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
 
 from .models import Message, ToolCall
+
+Summarizer = Callable[[list[Message], str], str]
 
 
 @dataclass
@@ -86,8 +88,10 @@ def build_system_prompt(tool_specs: list[dict[str, Any]], state: dict[str, Any],
 
 
 class ContextManager:
-    def __init__(self, config: ContextConfig | None = None) -> None:
+    def __init__(self, config: ContextConfig | None = None, summarizer: Summarizer | None = None) -> None:
         self.config = config or ContextConfig()
+        # 可选摘要器（例如 LLMSummarizer(llm)）；不传则使用确定性抽取式摘要
+        self.summarizer = summarizer
 
     # ---------- 对外入口 ----------
     def build(
@@ -166,12 +170,25 @@ class ContextManager:
                 break
 
             evicted = unsummarized[:cut]
-            piece = self._summarize(evicted)
+            piece = self._summarize_evicted(evicted, session.summary)
             session.summary = self._merge_summary(session.summary, piece)
             session.summarized_until += cut
             changed = True
 
         return changed
+
+    def _summarize_evicted(self, evicted: list[Message], old_summary: str) -> str:
+        """优先用注入的摘要器（如 LLM）；异常或空输出时回退到确定性抽取式摘要。"""
+        fallback = self._summarize(evicted)
+        if self.summarizer is None:
+            return fallback
+        try:
+            generated = self.summarizer(evicted, old_summary)
+        except Exception:  # noqa: BLE001 - 摘要失败不能影响主流程
+            return fallback
+        if isinstance(generated, str) and generated.strip():
+            return generated.strip()
+        return fallback
 
     def _history_cost(self, messages: list[Message]) -> int:
         return sum(self._message_cost(m) for m in messages)
@@ -258,3 +275,52 @@ class ContextManager:
 
         # 未知角色降级为 user，避免破坏协议
         return {"role": "user", "content": message.content}
+
+
+class LLMSummarizer:
+    """可选的 LLM 摘要器：把被淘汰的轮次交给 LLM 生成「增量摘要」。
+
+    默认不启用（默认是确定性抽取式摘要）；开启后每次触发压缩会多一次 LLM 调用，
+    因此只总结本次被淘汰的消息，并通过 old_summary 提供上下文，避免重复总结旧内容。
+    调用失败或返回空时，ContextManager 会自动回退到抽取式摘要，主流程不受影响。
+    """
+
+    SYSTEM_PROMPT = (
+        "你是一个对话摘要助手。请把给定的新增历史对话压缩成简洁的中文要点，"
+        "保留用户意图、关键事实、调用过的工具及重要结果。只输出摘要正文，不要输出解释。"
+    )
+
+    def __init__(self, llm: Any) -> None:
+        self.llm = llm
+
+    def __call__(self, messages: list[Message], old_summary: str) -> str:
+        prompt = (
+            f"已有摘要（仅供理解上下文，不要重复总结）：\n{old_summary or '（无）'}\n\n"
+            f"需要压缩的新增对话：\n{self._render_transcript(messages)}\n\n"
+            "请只针对「新增对话」输出摘要要点，每条一行，以 '- ' 开头，不超过 300 字。"
+        )
+        raw = self.llm.chat(
+            [
+                {"role": "system", "content": self.SYSTEM_PROMPT},
+                {"role": "user", "content": prompt},
+            ]
+        )
+        return str(raw).strip()
+
+    @staticmethod
+    def _render_transcript(messages: list[Message]) -> str:
+        lines: list[str] = []
+        for message in messages:
+            if message.role == "user":
+                lines.append(f"用户：{message.content[:300]}")
+            elif message.role == "assistant" and message.tool_calls:
+                calls = "，".join(
+                    f"{call.name}({json.dumps(call.arguments, ensure_ascii=False)[:100]})"
+                    for call in message.tool_calls
+                )
+                lines.append(f"助手调用工具：{calls}")
+            elif message.role == "assistant":
+                lines.append(f"助手：{message.content[:300]}")
+            elif message.role == "tool":
+                lines.append(f"工具[{message.tool_name}] 结果：{message.content[:150]}")
+        return "\n".join(lines)

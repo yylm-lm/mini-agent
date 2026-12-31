@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from typing import Any
@@ -20,6 +21,7 @@ from agent import (
 )
 from agent.errors import LLMError
 from agent.llm import LLMClient
+from agent.tools import Tool, ToolSpec
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 KB_DIR = PROJECT_ROOT / "docs" / "kb"
@@ -67,6 +69,21 @@ class AlwaysFailLLM(LLMClient):
     def chat(self, messages: list[dict[str, Any]]) -> str:
         self.attempts += 1
         raise LLMError("模拟服务不可用", retryable=self.retryable)
+
+
+class SlowTool(Tool):
+    """执行 0.5s、超时 0.05s 的测试工具（守护线程不会阻塞进程退出）。"""
+
+    spec = ToolSpec(
+        name="slow",
+        description="慢工具（测试超时）",
+        parameters={"type": "object", "properties": {}, "additionalProperties": False},
+        timeout_s=0.05,
+    )
+
+    def execute(self, arguments, ctx):
+        time.sleep(0.5)
+        return "done"
 
 
 class AgentTestCase(unittest.TestCase):

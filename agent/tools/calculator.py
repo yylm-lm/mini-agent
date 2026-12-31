@@ -5,6 +5,7 @@ from __future__ import annotations
 import ast
 import math
 import operator
+import warnings
 from typing import Any, Callable
 
 from ..errors import ToolExecutionError
@@ -14,6 +15,8 @@ from .base import Tool, ToolContext, ToolSpec
 class CalculatorTool(Tool):
     MAX_LENGTH = 200
     MAX_EXPONENT = 1000
+    MAX_POWER_DIGITS = 1000  # 幂运算结果最多约 1000 位十进制
+    MAX_RESULT_BITS = 14000  # 约 4200 位十进制，低于 Python int->str 的 4300 位限制
 
     _BIN_OPS: dict[type, Callable[[Any, Any], Any]] = {
         ast.Add: operator.add,
@@ -75,9 +78,13 @@ class CalculatorTool(Tool):
             raise ToolExecutionError(f"表达式过长（最多 {self.MAX_LENGTH} 个字符）")
 
         try:
-            tree = ast.parse(expression, mode="eval")
-        except SyntaxError as exc:
-            raise ToolExecutionError(f"表达式语法错误: {exc.msg}") from exc
+            # 表达式里出现非法转义（如 "\c"）时 ast.parse 会发 SyntaxWarning，这里静默处理
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", SyntaxWarning)
+                tree = ast.parse(expression, mode="eval")
+        except (SyntaxError, ValueError) as exc:
+            message = exc.msg if isinstance(exc, SyntaxError) else str(exc)
+            raise ToolExecutionError(f"表达式语法错误: {message}") from exc
 
         try:
             value = self._eval(tree.body)
@@ -87,11 +94,14 @@ class CalculatorTool(Tool):
             raise ToolExecutionError("除数不能为 0") from exc
         except OverflowError as exc:
             raise ToolExecutionError("数值溢出") from exc
-        except (ValueError, TypeError) as exc:
+        except (ValueError, TypeError, RecursionError) as exc:
             raise ToolExecutionError(f"数学计算错误: {exc}") from exc
 
         if isinstance(value, complex):
             raise ToolExecutionError("结果不是实数")
+        if isinstance(value, int) and value.bit_length() > self.MAX_RESULT_BITS:
+            # Python 3.11+ 对超长整数转字符串有 4300 位限制，这里提前拦截避免 ValueError
+            raise ToolExecutionError("计算结果过大，已拒绝输出")
         if isinstance(value, float):
             if not math.isfinite(value):
                 raise ToolExecutionError("结果不是有限数值")
@@ -126,6 +136,14 @@ class CalculatorTool(Tool):
                 # 防止 9**9**9 这类指数爆炸拖垮进程
                 if abs(right) > self.MAX_EXPONENT:
                     raise ToolExecutionError(f"指数绝对值不能超过 {self.MAX_EXPONENT}")
+                # 防止 (10**999)**999 这类「指数不大但结果巨大」的表达式
+                if abs(left) > 1:
+                    if isinstance(left, int):
+                        log10_left = left.bit_length() * 0.3010299956639812
+                    else:
+                        log10_left = math.log10(abs(left))
+                    if abs(right) * log10_left > self.MAX_POWER_DIGITS:
+                        raise ToolExecutionError("幂运算结果过大，已拒绝计算")
                 return left**right
             op = self._BIN_OPS.get(type(node.op))
             if op is None:

@@ -71,6 +71,21 @@ class CalculatorTest(unittest.TestCase):
         with self.assertRaises(ToolExecutionError):
             self.calc("1e308 * 10")
 
+    def test_rejects_huge_power_result(self) -> None:
+        # 指数本身不大（999），但结果约 10^998001 位，必须在计算前拦截
+        with self.assertRaises(ToolExecutionError) as cm:
+            self.calc("(10 ** 999) ** 999")
+        self.assertIn("过大", str(cm.exception))
+
+    def test_rejects_huge_integer_result(self) -> None:
+        with self.assertRaises(ToolExecutionError) as cm:
+            self.calc(" * ".join(["10 ** 900"] * 5))  # 4501 位整数
+        self.assertIn("过大", str(cm.exception))
+
+    def test_null_byte_in_expression(self) -> None:
+        with self.assertRaises(ToolExecutionError):
+            self.calc("1 +\x00 1")
+
     def test_math_domain_error(self) -> None:
         with self.assertRaises(ToolExecutionError):
             self.calc("sqrt(-1)")

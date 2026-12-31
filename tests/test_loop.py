@@ -8,7 +8,7 @@ import unittest
 from agent.errors import LLMError, SessionStorageError
 from agent.llm import LLMClient
 from agent.loop import FALLBACK_INTERNAL_ERROR, FALLBACK_LLM_ERROR, FALLBACK_MAX_STEPS, FALLBACK_PARSE_ERROR
-from tests.helpers import AgentTestCase, AlwaysFailLLM, FlakyLLM, final, multi_tool, tool
+from tests.helpers import AgentTestCase, AlwaysFailLLM, FlakyLLM, SlowTool, final, multi_tool, tool
 
 
 class BrokenLLM(LLMClient):
@@ -126,6 +126,22 @@ class LoopErrorHandlingTest(AgentTestCase):
         self.assertFalse(result.tool_events[0].ok)
         self.assertIn("除数不能为 0", result.tool_events[0].output)
         self.assertIn("除数不能为 0", result.answer)
+
+    def test_tool_timeout_is_fed_back_to_llm_and_traced(self) -> None:
+        self.registry.register(SlowTool())
+        self.make_runtime([tool("slow"), final("工具超时了，稍后再试")])
+        session = self.new_session()
+        result = self.runtime.run_turn(session, "调用慢工具")
+
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.answer, "工具超时了，稍后再试")
+        event = result.tool_events[0]
+        self.assertFalse(event.ok)
+        self.assertTrue(event.timed_out)
+        self.assertIn("超时", event.error or "")
+        tool_result_event = self.tracer.events_of_type("tool_result")[0]
+        self.assertTrue(tool_result_event.data["timed_out"])
+        self.assertIn("超时", self.llm.calls[1][-1]["content"])
 
     def test_parse_error_triggers_correction_and_recovers(self) -> None:
         self.make_runtime(["这不是 JSON", final("纠正后的回答")])

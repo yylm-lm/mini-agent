@@ -18,11 +18,12 @@ from __future__ import annotations
 import hashlib
 import json
 import re
+import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from typing import Any
 
-from ..errors import ToolExecutionError
+from ..errors import ToolExecutionError, ToolTimeoutError
 from ..models import ToolResult
 
 _NAME_RE = re.compile(r"^[a-z][a-z0-9_]{1,31}$")
@@ -31,12 +32,17 @@ _MAX_IDEMPOTENCY_LEDGER = 200
 
 @dataclass(frozen=True)
 class ToolSpec:
-    """工具的静态元数据。idempotent 表示「重试是否安全 / 是否天然幂等」。"""
+    """工具的静态元数据。idempotent 表示「重试是否安全 / 是否天然幂等」。
+
+    timeout_s 为单次工具执行的超时时间（秒）；<=0 表示不限制。
+    超时后框架返回结构化错误并继续循环，不会阻塞主循环。
+    """
 
     name: str
     description: str
     parameters: dict[str, Any]
     idempotent: bool = True
+    timeout_s: float = 5.0
 
 
 @dataclass
@@ -201,6 +207,38 @@ class ToolRegistry:
         ]
 
     # ---------- 执行 ----------
+    @staticmethod
+    def _execute_with_timeout(tool: Tool, arguments: dict[str, Any], ctx: ToolContext) -> Any:
+        """在守护线程中执行工具并等待 timeout_s。
+
+        超时抛 ToolTimeoutError（由 execute 转成 ToolResult(timed_out=True)）。
+        说明：Python 无法安全强杀线程，超时后工作线程仍可能继续运行并完成副作用——
+        这正是架构设计题里「超时进入 UNKNOWN、写操作必须靠幂等键/查询状态」的现实来源。
+        """
+        timeout = tool.spec.timeout_s
+        if timeout is None or timeout <= 0:
+            return tool.execute(arguments, ctx)
+
+        box: list[tuple[str, Any]] = []
+        done = threading.Event()
+
+        def target() -> None:
+            try:
+                box.append(("ok", tool.execute(arguments, ctx)))
+            except BaseException as exc:  # noqa: BLE001 - 原样传回调用线程
+                box.append(("err", exc))
+            finally:
+                done.set()
+
+        worker = threading.Thread(target=target, name=f"tool-{tool.spec.name}", daemon=True)
+        worker.start()
+        if not done.wait(timeout):
+            raise ToolTimeoutError(f"工具 '{tool.spec.name}' 执行超时（超过 {timeout} 秒）")
+        kind, payload = box[0]
+        if kind == "ok":
+            return payload
+        raise payload
+
     def execute(self, name: str, arguments: Any, ctx: ToolContext) -> ToolResult:
         tool = self._tools.get(name)
         if tool is None:
@@ -225,9 +263,12 @@ class ToolRegistry:
                 return ToolResult(ok=True, content=str(cached["content"]), deduped=True)
 
         try:
-            content = tool.execute(arguments, ctx)
+            content = self._execute_with_timeout(tool, arguments, ctx)
             if not isinstance(content, str):
                 content = str(content)
+        except ToolTimeoutError as exc:
+            # 超时：结果未知（写操作可能已在后台线程完成），标记 timed_out 供上层/ trace 识别
+            return ToolResult(ok=False, error=str(exc), timed_out=True)
         except ToolExecutionError as exc:
             return ToolResult(ok=False, error=str(exc))
         except Exception as exc:  # 工具内部未预期异常也不能打崩主循环

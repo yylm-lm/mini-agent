@@ -4,6 +4,8 @@
     python -m agent                 # 有 AGENT_LLM_API_KEY 用真实 LLM，否则用离线规则桩
     python -m agent --demo          # 脚本化演示：calculator / weather + todo / todo list
     python -m agent --session sess_xxx --user alice --show-trace
+    python -m agent --store sqlite  # 使用 SQLite 会话库（默认 JSON 文件存储）
+    python -m agent --llm-summary   # 接入真实 LLM 时，用 LLM 生成上下文压缩摘要
 """
 
 from __future__ import annotations
@@ -12,14 +14,17 @@ import argparse
 import json
 import os
 import sys
+from pathlib import Path
 from typing import Any
 
+from .context import LLMSummarizer
 from .errors import AgentError, ConfigurationError
 from .factory import PROJECT_ROOT, create_runtime
 from .llm import OpenAICompatibleLLM, ScriptedLLM
 from .loop import AgentConfig, AgentRuntime, TurnResult
 from .rule_llm import RuleBasedLLM
 from .session import Session, SessionStore
+from .sqlite_store import SQLiteSessionStore
 
 
 def load_dotenv(path: str | os.PathLike[str] | None = None) -> dict[str, str]:
@@ -202,9 +207,24 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--session", default=None, help="继续指定会话 ID；不传则新建会话")
     parser.add_argument("--demo", action="store_true", help="运行脚本化离线演示（不访问网络）")
     parser.add_argument("--show-trace", action="store_true", help="打印工具调用 trace 摘要")
-    parser.add_argument("--data-dir", default=None, help="会话存储目录（默认 data/sessions）")
+    parser.add_argument(
+        "--store",
+        choices=["json", "sqlite"],
+        default="json",
+        help="会话存储后端：json（默认，文件）或 sqlite（单文件数据库，WAL + 事务）",
+    )
+    parser.add_argument(
+        "--data-dir",
+        default=None,
+        help="会话存储位置：json 为目录（默认 data/sessions），sqlite 为数据库文件（默认 data/agent.db）",
+    )
     parser.add_argument("--log-file", default=None, help="trace JSONL 日志路径（默认 logs/trace.jsonl）")
     parser.add_argument("--max-steps", type=int, default=8, help="单个 turn 最大循环步数（默认 8）")
+    parser.add_argument(
+        "--llm-summary",
+        action="store_true",
+        help="接入真实 LLM 时，用 LLM 生成上下文压缩摘要（默认确定性抽取式摘要；失败自动回退）",
+    )
     return parser
 
 
@@ -225,11 +245,26 @@ def main(argv: list[str] | None = None) -> int:
         print("[提示] 未检测到 AGENT_LLM_API_KEY / AGENT_LLM_MODEL，使用离线规则桩模型（仅用于演示主循环）。")
         llm = RuleBasedLLM()
 
+    summarizer = None
+    if args.llm_summary:
+        if isinstance(llm, OpenAICompatibleLLM):
+            summarizer = LLMSummarizer(llm)
+        else:
+            print("[提示] --llm-summary 仅在接入真实 LLM 时生效，当前继续使用确定性抽取式摘要。")
+
+    if args.store == "sqlite":
+        db_path = Path(args.data_dir) if args.data_dir else PROJECT_ROOT / "data" / "agent.db"
+        store: SessionStore | SQLiteSessionStore = SQLiteSessionStore(db_path)
+    else:
+        sessions_dir = Path(args.data_dir) if args.data_dir else PROJECT_ROOT / "data" / "sessions"
+        store = SessionStore(sessions_dir)
+
     runtime = create_runtime(
         llm,
-        data_dir=args.data_dir,
+        store=store,
         log_path=args.log_file,
         agent_config=AgentConfig(max_steps=args.max_steps),
+        summarizer=summarizer,
         echo_trace=args.show_trace,
     )
 

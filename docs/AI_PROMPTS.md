@@ -32,13 +32,19 @@
 
 > 为这个 Agent 主循环列出测试矩阵，按「正常路径 / 工具异常 / LLM 异常 / 解析异常 / 上下文压缩 / 会话隔离 / 追问 / 幂等」分类，每条给出输入、期望状态、期望 trace 事件。不要写测试代码，先给矩阵。
 
-用途：对照矩阵逐项落成测试文件（第二轮加固后共 12 个文件、146 个用例）；补齐了「持久化失败不影响返回」「trace 不泄露密钥」「压缩不能拆散工具调用对」等容易被漏测的分支。
+用途：对照矩阵逐项落成测试文件（第三轮迭代后共 14 个文件、172 个用例）；补齐了「持久化失败不影响返回」「trace 不泄露密钥」「压缩不能拆散工具调用对」等容易被漏测的分支。
 
 ### Prompt 7：以面试官视角做第二轮挑刺
 
 > 假设你是面试官，要一行行过这份 Agent 代码。请从「协议解析边界、异常与降级、并发安全、上下文预算、消息/工具 ID 关联、可观测性」六个角度各挑出最可能被问住的 3 个问题，并指出当前实现里真实存在的漏洞（不要泛泛而谈）。
 
 用途：促成第二轮加固——发现并修复了孤立 `{` 漏解析、解析纠错不回显上次输出、`reasoning_content` 丢失、同会话并发交错、单轮 pending 膨胀、重复 `call_id` 六个问题（见问题 10~15），并新增 `tests/test_concurrency.py` 与 `tests/test_integration.py`。
+
+### Prompt 8：第三轮——从「能跑」到「经得起追问」
+
+> 继续按生产标准挑刺：工具执行没有超时怎么办？会话存储只有 JSON 文件，并发写和查询怎么保证一致性？摘要只用规则抽取，模型能力浪费了怎么加 LLM 摘要又保证失败可回退？再补一轮随机 fuzz 测解析器和计算器，看看会不会崩。
+
+用途：促成第三轮迭代——工具守护线程超时（`timed_out`）、`SQLiteSessionStore`（WAL + 原子 upsert）、可选 `LLMSummarizer` 与自动回退、`tests/test_sqlite_store.py`（11 例）与 `tests/test_robustness.py`（3 个 fuzz 用例），见问题 16~19。
 
 ### Prompt 5：架构设计题（第 4 题）追问
 
@@ -147,14 +153,40 @@
 - **现象**：模型可能在一次输出里给多个调用相同的 `id`，或给出非 `call_` 前缀的自定义 id，导致 trace 与消息里的 `call_id` 冲突。
 - **修复**：运行时统一校正：缺失、不以 `call_` 开头或重复时重新生成 `call_xxx`；测试断言两个重复 id 的调用最终 id 唯一且与历史 tool 消息一致。
 
+### 问题 16：工具执行没有超时，慢工具会拖死整个 turn（第三轮加固发现）
+
+- **现象**：所有工具同步执行，一个卡住的工具会让 `run_turn` 无限等待，`max_steps` 也救不了。
+- **修复**：`ToolSpec` 增加 `timeout_s`（默认 5.0s），`ToolRegistry.execute` 在守护线程中执行，`done.wait(timeout)` 超时后抛 `ToolTimeoutError` 并转成 `ToolResult(ok=False, timed_out=True)` 喂回 LLM；trace 的 `tool_result` 与 `ToolEvent` 都带 `timed_out`。
+- **诚实边界**：Python 线程无法安全强杀，超时后工作线程可能继续跑完。因此**有副作用的工具必须带业务幂等键**，这正是架构设计题里 `UNKNOWN` 状态的来源；生产应换成可取消的子进程/异步任务。
+- **验证**：`SlowTool(timeout_s=0.05, sleep 0.5)` 断言 turn 在 0.3s 内返回、状态 `completed`、模型看到超时错误后给出兜底回答；trace 中 `timed_out=True`。
+
+### 问题 17：SQLite 后端为什么这样写（第三轮新增）
+
+- **讨论**：JSON 文件存储便于演示，但生产更常见的持久化是数据库；新增 `SQLiteSessionStore` 作为可选后端（`--store sqlite`），接口与 `SessionStore` 完全一致。
+- **决定**：① `(user_id, session_id)` 复合主键，`save` 用 `INSERT ... ON CONFLICT DO UPDATE` 原子 upsert，避免「先查后写」的竞态；② 开启 WAL 与 `synchronous=NORMAL` 提升并发读与写入吞吐；③ 连接 `check_same_thread=False`，所有操作由 `RLock` 串行化，和运行时会话锁配合；④ 读出的 JSON 损坏或 `user_id` 与键不一致时抛 `SessionStorageError`，不静默返回脏数据；⑤ 仍强制 `validate_id` 白名单。
+- **验证**：`tests/test_sqlite_store.py` 11 例覆盖增删改查、跨用户隔离、重启恢复、损坏数据、并发保存。
+
+### 问题 18：LLM 摘要如何做到「可选且失败可回退」（第三轮新增）
+
+- **讨论**：抽取式摘要确定性好但信息密度低；直接换成 LLM 摘要又引入额外调用失败与不可测试性。
+- **决定**：`ContextManager` 接受可选 `summarizer: (old_messages, old_summary) -> str`；`LLMSummarizer(llm)` 用独立 system prompt 要求输出纯文本摘要（不是 JSON 协议）；调用抛异常、返回空串或结果为空时**自动回退抽取式摘要**，不记错也不让 turn 失败。默认 `None`，行为与之前完全一致；CLI `--llm-summary` 开启。
+- **验证**：`tests/test_context.py` 的 `SummarizerHookTest` 6 例覆盖正常调用、传参内容、异常回退、空串回退、默认不调用、摘要长度上限。
+
+### 问题 19：fuzz 测试暴露的 `SyntaxWarning` 与超大整数（第三轮新增）
+
+- **现象**：随机生成含反斜杠的表达式喂给 `calculator` 时，Python 3.12+ 在 `ast.parse` 阶段打印 `SyntaxWarning: invalid escape sequence` 到 stderr，污染 CLI 输出；另外 `10**10000` 这类输入虽然指数 ≤ 1000 的检查能拦一部分，但嵌套幂（如 `(10**100)**100`）仍可构造出超大整数导致内存与计算耗时暴涨。
+- **修复**：`execute` 中用 `warnings.catch_warnings()` 忽略 `SyntaxWarning`，捕获 `(SyntaxError, ValueError)` 统一转 `ToolValidationError`；`Pow` 求值前检查指数范围、并用 `bit_length()` 估算整数结果位数，超过 `MAX_RESULT_BITS=14000` 直接拒绝；`_MAX_LENGTH=200` 限制表达式长度。
+- **验证**：`tests/test_robustness.py` 用固定种子随机生成 300 条畸形输入喂给 `parse_llm_output` 与 `calculator`，断言不崩溃、要么返回合法结果要么抛受控异常。
+
 ---
 
 ## 3. AI 生成内容的复核方式
 
 - **逐行过代码**：所有 `agent/` 下代码按模块人工检查；重点检查边界条件（空输入、非法类型、bool 是 int 子类、除零、指数爆炸、路径穿越、ID 白名单）。
-- **测试驱动**：先列测试矩阵，再实现；146 个用例全部通过后才写文档。
+- **测试驱动**：先列测试矩阵，再实现；172 个用例全部通过后才写文档。
 - **反向验证**：故意用错误输入跑 demo（未知工具、错误参数、非 JSON 输出、LLM 抛错、磁盘写失败）确认降级路径与 trace 正确。
 - **第二轮加固**：完成第一版后，以「面试官会怎么挑刺」的视角重新审查，又修掉了孤立花括号漏解析、纠错不回显、`reasoning_content` 丢失、同会话并发交错、pending 膨胀、重复 `call_id` 六个问题，并补齐了并发测试与 5 轮长对话集成测试。
+- **第三轮迭代**：补上工具超时控制（守护线程 + `timed_out`）、可选 SQLite 存储后端、可选 LLM 摘要器（失败自动回退），并用固定种子 fuzz 测试解析器与计算器，修复了 `SyntaxWarning` 污染输出与超大整数结果两个问题；测试增至 14 个文件 172 例。
 - **安全复查**：全局搜索确认仓库没有任何真实 Key / Bearer Token；`.gitignore` 覆盖 `.env`、`data/`、`logs/`；`.env.example` 仅占位符。
 
 ---

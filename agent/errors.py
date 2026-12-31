@@ -25,6 +25,10 @@ class ToolExecutionError(AgentError):
     """工具执行失败（业务错误 / 非法输入 / 依赖不可用等）。"""
 
 
+class ToolTimeoutError(ToolExecutionError):
+    """工具执行超时。注意：超时不代表没有产生副作用（见架构题 UNKNOWN 状态）。"""
+
+
 class LLMError(AgentError):
     """LLM 调用失败。retryable 表示是否值得重试（网络错误 / 429 / 5xx 为 True）。"""
 

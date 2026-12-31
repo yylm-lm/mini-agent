@@ -4,7 +4,8 @@ from __future__ import annotations
 
 import unittest
 
-from agent.context import ContextConfig, ContextManager
+from agent.context import ContextConfig, ContextManager, LLMSummarizer
+from agent.llm import ScriptedLLM
 from agent.models import Message, ToolCall
 from agent.session import Session
 from agent.tools import build_default_registry
@@ -239,6 +240,75 @@ class ContextCompressionTest(unittest.TestCase):
         )
         self.assertIn("之前聊过用户叫小明。", messages[0]["content"])
         self.assertEqual(messages[1], {"role": "user", "content": "我叫什么？"})
+
+
+class SummarizerHookTest(unittest.TestCase):
+    def _make_long_session(self) -> Session:
+        session = make_session()
+        for i in range(12):
+            append_turn(session, f"第{i}轮用户问题：" + "问" * 100, f"第{i}轮助手回答：" + "答" * 100)
+        return session
+
+    def _config(self) -> ContextConfig:
+        return ContextConfig(max_history_chars=700, min_recent_messages=4, max_summary_chars=3000)
+
+    def test_custom_summarizer_is_used(self) -> None:
+        calls: list[tuple[int, str]] = []
+
+        def summarizer(messages, old_summary):
+            calls.append((len(messages), old_summary))
+            return "- 自定义摘要：用户进行了多轮问答"
+
+        session = self._make_long_session()
+        manager = ContextManager(self._config(), summarizer=summarizer)
+        self.assertTrue(manager.maybe_compress(session))
+        self.assertIn("自定义摘要", session.summary)
+        self.assertEqual(calls[0][1], "")  # 第一次压缩时旧摘要为空
+
+    def test_summarizer_exception_falls_back_to_extractive(self) -> None:
+        def broken(messages, old_summary):
+            raise RuntimeError("摘要服务挂了")
+
+        session = self._make_long_session()
+        manager = ContextManager(self._config(), summarizer=broken)
+        self.assertTrue(manager.maybe_compress(session))
+        self.assertIn("第0轮用户问题", session.summary)
+        self.assertIn("第0轮助手回答", session.summary)
+
+    def test_empty_summarizer_output_falls_back(self) -> None:
+        session = self._make_long_session()
+        manager = ContextManager(self._config(), summarizer=lambda messages, old: "   ")
+        self.assertTrue(manager.maybe_compress(session))
+        self.assertIn("第0轮用户问题", session.summary)
+
+    def test_llm_summarizer_builds_prompt_and_uses_llm_output(self) -> None:
+        llm = ScriptedLLM(["  - 用户询问了第0到第9轮问题  "])
+        session = self._make_long_session()
+        manager = ContextManager(self._config(), summarizer=LLMSummarizer(llm))
+        self.assertTrue(manager.maybe_compress(session))
+
+        self.assertIn("用户询问了第0到第9轮问题", session.summary)
+        system_message, user_message = llm.calls[0]
+        self.assertEqual(system_message["role"], "system")
+        self.assertIn("摘要", system_message["content"])
+        self.assertIn("第0轮用户问题", user_message["content"])
+        self.assertIn("已有摘要", user_message["content"])
+        self.assertIn("只针对「新增对话」", user_message["content"])
+
+    def test_llm_summarizer_failure_falls_back(self) -> None:
+        llm = ScriptedLLM([])  # 脚本耗尽 → LLMError
+        session = self._make_long_session()
+        manager = ContextManager(self._config(), summarizer=LLMSummarizer(llm))
+        self.assertTrue(manager.maybe_compress(session))
+        self.assertIn("第0轮用户问题", session.summary)
+
+    def test_llm_summarizer_passes_old_summary_as_context(self) -> None:
+        llm = ScriptedLLM(["- 增量摘要"])
+        summarizer = LLMSummarizer(llm)
+        result = summarizer([Message(role="user", content="新问题")], "旧摘要内容")
+        self.assertEqual(result, "- 增量摘要")
+        self.assertIn("旧摘要内容", llm.calls[0][1]["content"])
+        self.assertIn("新问题", llm.calls[0][1]["content"])
 
 
 if __name__ == "__main__":

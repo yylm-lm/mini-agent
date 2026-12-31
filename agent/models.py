@@ -94,6 +94,7 @@ class ToolResult:
     content: str = ""
     error: str | None = None
     deduped: bool = False  # True 表示命中幂等账本，未重复执行
+    timed_out: bool = False  # True 表示执行超时（结果未知，写操作可能已在后台完成）
 
     def to_text(self) -> str:
         """渲染给 LLM 的文本。"""

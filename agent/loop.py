@@ -63,6 +63,7 @@ class ToolEvent:
     output: str
     error: str | None = None
     deduped: bool = False
+    timed_out: bool = False
     duration_ms: float = 0.0
 
 
@@ -305,6 +306,7 @@ class AgentRuntime:
             tool=call.name,
             ok=result.ok,
             deduped=result.deduped,
+            timed_out=result.timed_out,
             duration_ms=duration_ms,
             output=_clip(output, 500),
             error=result.error,
@@ -318,5 +320,6 @@ class AgentRuntime:
             output=output,
             error=result.error,
             deduped=result.deduped,
+            timed_out=result.timed_out,
             duration_ms=duration_ms,
         )
