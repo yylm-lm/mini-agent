@@ -1,0 +1,280 @@
+"""Agent 主循环测试：四个步骤、多步工具、异常处理、trace。"""
+
+from __future__ import annotations
+
+import json
+import unittest
+
+from agent.errors import LLMError, SessionStorageError
+from agent.llm import LLMClient
+from agent.loop import FALLBACK_INTERNAL_ERROR, FALLBACK_LLM_ERROR, FALLBACK_MAX_STEPS, FALLBACK_PARSE_ERROR
+from tests.helpers import AgentTestCase, AlwaysFailLLM, FlakyLLM, final, multi_tool, tool
+
+
+class BrokenLLM(LLMClient):
+    """抛出非 LLMError 的未预期异常，用于验证兜底逻辑。"""
+
+    def chat(self, messages):
+        raise RuntimeError("unexpected bug")
+
+
+class LoopBasicTest(AgentTestCase):
+    def test_direct_reply_without_tool(self) -> None:
+        self.make_runtime([final("你好，我是 Agent")])
+        session = self.new_session()
+        result = self.runtime.run_turn(session, "你好")
+
+        self.assertTrue(result.ok)
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.steps, 1)
+        self.assertEqual(result.answer, "你好，我是 Agent")
+        self.assertEqual(result.tool_events, [])
+        self.assertEqual([m.role for m in session.messages], ["user", "assistant"])
+
+    def test_single_tool_call_then_final(self) -> None:
+        self.make_runtime([tool("calculator", expression="(12 + 8) * 3"), final("结果是 60")])
+        session = self.new_session()
+        result = self.runtime.run_turn(session, "算一下 (12 + 8) * 3")
+
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.steps, 2)
+        self.assertEqual(result.answer, "结果是 60")
+        self.assertEqual(len(result.tool_events), 1)
+        event = result.tool_events[0]
+        self.assertTrue(event.ok)
+        self.assertEqual(event.tool, "calculator")
+        self.assertEqual(event.output, "60")
+        # 历史：user → assistant(tool_calls) → tool → assistant(final)
+        self.assertEqual([m.role for m in session.messages], ["user", "assistant", "tool", "assistant"])
+        self.assertEqual(session.messages[1].tool_calls[0].name, "calculator")
+        self.assertEqual(session.messages[2].tool_name, "calculator")
+        self.assertTrue(session.messages[2].tool_ok)
+        self.assertEqual(session.messages[2].content, "60")
+
+    def test_multi_step_loop(self) -> None:
+        self.make_runtime(
+            [
+                tool("weather", city="北京", day="今天"),
+                tool("calculator", expression="8 + 18"),
+                final("北京今天 8~18℃，温差 10 度"),
+            ]
+        )
+        session = self.new_session()
+        result = self.runtime.run_turn(session, "北京今天天气怎么样，温差多少度？")
+
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.steps, 3)
+        self.assertEqual([e.tool for e in result.tool_events], ["weather", "calculator"])
+        self.assertEqual(result.tool_events[1].output, "26")
+
+    def test_multiple_tool_calls_in_one_response(self) -> None:
+        self.make_runtime(
+            [
+                multi_tool(
+                    ("weather", {"city": "北京"}),
+                    ("todo", {"action": "add", "content": "买牛奶"}),
+                ),
+                final("已查询天气并添加待办"),
+            ]
+        )
+        session = self.new_session()
+        result = self.runtime.run_turn(session, "北京天气怎么样？顺便记个待办：买牛奶")
+
+        self.assertEqual(result.steps, 2)
+        self.assertEqual([e.tool for e in result.tool_events], ["weather", "todo"])
+        self.assertTrue(all(e.ok for e in result.tool_events))
+        self.assertEqual(session.state["todos"][0]["content"], "买牛奶")
+
+    def test_empty_input_raises(self) -> None:
+        self.make_runtime([final("x")])
+        session = self.new_session()
+        with self.assertRaises(ValueError):
+            self.runtime.run_turn(session, "   ")
+        self.assertEqual(session.messages, [])
+
+
+class LoopErrorHandlingTest(AgentTestCase):
+    def test_unknown_tool_is_fed_back_to_llm(self) -> None:
+        self.make_runtime([tool("no_such_tool", x=1), final("抱歉，工具不可用")])
+        session = self.new_session()
+        result = self.runtime.run_turn(session, "试试未知工具")
+
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.steps, 2)
+        self.assertFalse(result.tool_events[0].ok)
+        self.assertIn("未知工具", result.tool_events[0].error or "")
+        # 第二次请求 LLM 时，上下文中带有失败的 tool_result
+        second_call = self.llm.calls[1]
+        self.assertTrue(any("[tool_result] name=no_such_tool ok=false" in m["content"] for m in second_call))
+
+    def test_invalid_arguments_are_fed_back_to_llm(self) -> None:
+        self.make_runtime([tool("calculator", expression=123), final("参数错了，我重新理解一下")])
+        session = self.new_session()
+        result = self.runtime.run_turn(session, "算一下")
+
+        self.assertEqual(result.status, "completed")
+        self.assertFalse(result.tool_events[0].ok)
+        self.assertIn("参数校验失败", result.tool_events[0].error or "")
+        self.assertIn("必须是字符串", result.tool_events[0].error or "")
+
+    def test_tool_business_error_is_fed_back_to_llm(self) -> None:
+        self.make_runtime([tool("calculator", expression="1/0"), final("除数不能为 0")])
+        session = self.new_session()
+        result = self.runtime.run_turn(session, "1 除以 0")
+
+        self.assertEqual(result.status, "completed")
+        self.assertFalse(result.tool_events[0].ok)
+        self.assertIn("除数不能为 0", result.tool_events[0].output)
+        self.assertIn("除数不能为 0", result.answer)
+
+    def test_parse_error_triggers_correction_and_recovers(self) -> None:
+        self.make_runtime(["这不是 JSON", final("纠正后的回答")])
+        session = self.new_session()
+        result = self.runtime.run_turn(session, "你好")
+
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.steps, 2)
+        self.assertEqual(result.answer, "纠正后的回答")
+        # 第二次调用 LLM 时带上了协议纠错提示
+        self.assertTrue(self.llm.calls[1][-1]["content"].startswith("[protocol_error]"))
+        self.assertEqual(len(self.tracer.events_of_type("parse_error")), 1)
+
+    def test_parse_error_exhausted_returns_fallback(self) -> None:
+        self.make_runtime(["bad-1", "bad-2", "bad-3"], config=self._fast_config(max_parse_retries=2))
+        session = self.new_session()
+        result = self.runtime.run_turn(session, "你好")
+
+        self.assertEqual(result.status, "parse_error")
+        self.assertEqual(result.steps, 3)
+        self.assertEqual(result.answer, FALLBACK_PARSE_ERROR)
+        # 仍然写入一条 assistant 兜底消息，保证历史完整
+        self.assertEqual(session.messages[-1].role, "assistant")
+        self.assertEqual(session.messages[-1].content, FALLBACK_PARSE_ERROR)
+
+    def test_max_steps_limits_infinite_tool_loop(self) -> None:
+        self.make_runtime(
+            [tool("calculator", expression="1+1"), tool("calculator", expression="2+2")],
+            config=self._fast_config(max_steps=2),
+        )
+        session = self.new_session()
+        result = self.runtime.run_turn(session, "一直算")
+
+        self.assertEqual(result.status, "max_steps")
+        self.assertEqual(result.steps, 2)
+        self.assertEqual(len(result.tool_events), 2)
+        self.assertEqual(result.answer, FALLBACK_MAX_STEPS.format(max_steps=2))
+        self.assertEqual(len(self.tracer.events_of_type("max_steps_reached")), 1)
+
+    def test_llm_retryable_error_retries_and_succeeds(self) -> None:
+        llm = FlakyLLM(failures=1, final_text="重试成功")
+        self.make_runtime(llm=llm)
+        session = self.new_session()
+        result = self.runtime.run_turn(session, "你好")
+
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.answer, "重试成功")
+        self.assertEqual(llm.attempts, 2)
+        self.assertEqual(self.sleeps, [0.5])
+        self.assertEqual(len(self.tracer.events_of_type("llm_error")), 1)
+
+    def test_llm_retryable_error_exhausted(self) -> None:
+        llm = AlwaysFailLLM(retryable=True)
+        self.make_runtime(llm=llm, config=self._fast_config(max_llm_retries=2, retry_backoff_s=0.5))
+        session = self.new_session()
+        result = self.runtime.run_turn(session, "你好")
+
+        self.assertEqual(result.status, "llm_error")
+        self.assertEqual(result.answer, FALLBACK_LLM_ERROR)
+        self.assertEqual(llm.attempts, 3)
+        self.assertEqual(self.sleeps, [0.5, 1.0])
+        self.assertEqual(session.messages[-1].content, FALLBACK_LLM_ERROR)
+
+    def test_llm_non_retryable_error_does_not_retry(self) -> None:
+        llm = AlwaysFailLLM(retryable=False)
+        self.make_runtime(llm=llm)
+        session = self.new_session()
+        result = self.runtime.run_turn(session, "你好")
+
+        self.assertEqual(result.status, "llm_error")
+        self.assertEqual(llm.attempts, 1)
+        self.assertEqual(self.sleeps, [])
+
+    def test_unexpected_exception_is_contained(self) -> None:
+        self.make_runtime(llm=BrokenLLM())
+        session = self.new_session()
+        result = self.runtime.run_turn(session, "你好")
+
+        self.assertEqual(result.status, "error")
+        self.assertEqual(result.answer, FALLBACK_INTERNAL_ERROR)
+        self.assertEqual(len(self.tracer.events_of_type("error")), 1)
+        self.assertEqual(session.messages[-1].role, "assistant")
+
+    def test_persist_failure_does_not_break_turn(self) -> None:
+        self.make_runtime([final("回答")])
+        session = self.new_session()
+
+        def broken_save(_session):
+            raise SessionStorageError("磁盘已满")
+
+        self.runtime.store.save = broken_save  # type: ignore[method-assign]
+        result = self.runtime.run_turn(session, "你好")
+
+        self.assertEqual(result.status, "completed")
+        self.assertEqual(result.answer, "回答")
+        self.assertEqual(len(self.tracer.events_of_type("persist_error")), 1)
+
+    def _fast_config(self, **overrides):
+        from agent.loop import AgentConfig
+
+        params = {"sleep_fn": self.sleeps.append}
+        params.update(overrides)
+        return AgentConfig(**params)
+
+
+class LoopTraceTest(AgentTestCase):
+    def test_trace_events_and_jsonl_log(self) -> None:
+        self.make_runtime([tool("calculator", expression="1+1"), final("2")])
+        session = self.new_session()
+        result = self.runtime.run_turn(session, "1+1 等于多少")
+
+        types = [e.type for e in self.tracer.events_for_trace(result.trace_id)]
+        for expected in ("turn_start", "llm_request", "llm_returned", "llm_response", "tool_call", "tool_result", "turn_end"):
+            self.assertIn(expected, types)
+
+        tool_call = self.tracer.events_of_type("tool_call")[0]
+        tool_result = self.tracer.events_of_type("tool_result")[0]
+        self.assertEqual(tool_call.data["tool"], "calculator")
+        self.assertEqual(tool_result.data["call_id"], tool_call.data["call_id"])
+        self.assertTrue(tool_result.data["ok"])
+        self.assertEqual(tool_result.data["output"], "2")
+
+        # JSONL 日志落盘且可解析
+        lines = (self.root / "trace.jsonl").read_text(encoding="utf-8").strip().splitlines()
+        self.assertGreaterEqual(len(lines), 7)
+        parsed = [json.loads(line) for line in lines]
+        self.assertTrue(all("trace_id" in item and "event" in item for item in parsed))
+        self.assertTrue(any(item["event"] == "tool_call" for item in parsed))
+
+    def test_thought_not_persisted_but_recorded_in_trace(self) -> None:
+        self.make_runtime([final("答案", thought="这是模型内部的秘密思考")])
+        session = self.new_session()
+        self.runtime.run_turn(session, "问题")
+
+        assistant = session.messages[-1]
+        self.assertEqual(assistant.role, "assistant")
+        self.assertIsNone(assistant.thought)
+        self.assertNotIn("thought", assistant.to_dict())
+        response_event = self.tracer.events_of_type("llm_response")[0]
+        self.assertIn("秘密思考", response_event.data["thought"])
+
+    def test_trace_does_not_leak_prompt_secrets(self) -> None:
+        self.make_runtime([final("ok")])
+        session = self.new_session()
+        self.runtime.run_turn(session, "你好")
+        raw_log = (self.root / "trace.jsonl").read_text(encoding="utf-8")
+        self.assertNotIn("Authorization", raw_log)
+        self.assertNotIn("Bearer", raw_log)
+
+
+if __name__ == "__main__":
+    unittest.main()
