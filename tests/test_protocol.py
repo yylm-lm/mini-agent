@@ -145,5 +145,19 @@ class ProtocolParseTest(unittest.TestCase):
             parse_llm_output('{"tool_calls": "calculator"}')
 
 
+class ProtocolScanTest(unittest.TestCase):
+    def test_many_unclosed_braces_before_real_json(self) -> None:
+        raw = "{" * 60 + " 说明文字 " + '{"final_answer": "ok"}'
+        self.assertEqual(parse_llm_output(raw).final_answer, "ok")
+
+    def test_stray_quote_reset_at_newline(self) -> None:
+        raw = '注意 "{ 这个引号没有闭合\n{"final_answer": "ok"}'
+        self.assertEqual(parse_llm_output(raw).final_answer, "ok")
+
+    def test_balanced_garbage_object_before_real_json(self) -> None:
+        raw = '{不是 JSON} 然后 {"final_answer": "ok"}'
+        self.assertEqual(parse_llm_output(raw).final_answer, "ok")
+
+
 if __name__ == "__main__":
     unittest.main()

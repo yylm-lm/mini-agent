@@ -5,12 +5,27 @@
 - 不依赖 langgraph / openhands / openclaw / PI 等任何 Agent 框架；
 - **仓库中不包含任何 LLM API Key**：密钥只从环境变量读取，`.env` 已被 `.gitignore` 忽略；
 - 自带脚本化桩模型与离线规则桩，**不配置 API Key 也能完整运行 demo 与全部测试**；
-- 172 个单元测试全部通过，覆盖主循环各分支、异常处理、会话隔离、并发安全、上下文压缩、追问、幂等去重、fuzz 健壮性等；
+- 184 个单元测试全部通过，覆盖主循环各分支、异常处理、会话隔离、并发安全、上下文压缩、追问、幂等去重、fuzz 健壮性等；
 - 细节加固：解析器容忍孤立花括号 / 转义引号 / 代码块，兼容推理模型 `reasoning_content`，同一会话并发串行、不同会话互不阻塞，单轮工具结果超预算时软压缩；
 - 工程化能力：工具级超时控制（`ToolSpec.timeout_s`，超时进入 `timed_out` 并回喂 LLM）、JSON / SQLite 双会话存储后端（`--store sqlite`）、可选 LLM 摘要器（`--llm-summary`，失败自动回退抽取式）、计算器结果上限防护。
 
 > 架构设计题（第 4 题：Agent 的幂等性与重试设计）见 [docs/architecture.md](docs/architecture.md)
 > AI Prompt 与问题解决记录见 [docs/AI_PROMPTS.md](docs/AI_PROMPTS.md)
+> 真实模型运行记录见 [docs/REAL_RUN.md](docs/REAL_RUN.md)（由 `python scripts/record_real_run.py` 生成）
+
+---
+
+## 0. 最小核心与加分项（先看这里）
+
+题目硬性要求对应「最小核心」，其余是主动加固与加分项；面试时可据此说明哪些是必须的、哪些是额外做的，避免被问「这是你自己想的还是堆的」：
+
+| 层级 | 内容 | 位置 |
+| --- | --- | --- |
+| **最小核心（题目要求）** | 主循环 Step 1~4、5 个工具 + 注册/Schema 校验、prompt-based JSON 协议解析、Session 多窗口持久化、Context 预算与基础压缩、异常兜底、trace、单元测试、README / AI 记录 | `loop.py` / `protocol.py` / `tools/` / `session.py` / `context.py` / `trace.py` / `tests/` |
+| **稳健性加固（非必须但推荐）** | 解析器孤立花括号/引号容错、推理模型 `reasoning_content`、解析纠错回显、会话级锁、pending 软预算、`call_id` 去重、状态写隔离（copy-on-write）、异常中断时补齐孤立工具调用 | 见 3.4 / 3.9 / 3.11 |
+| **加分项（可选，可裁剪）** | 工具超时 `timed_out`、SQLite 存储后端、可选 LLM 摘要器、fuzz 测试、真实模型运行记录脚本 | `sqlite_store.py` / `LLMSummarizer` / `test_robustness.py` / `scripts/record_real_run.py` |
+
+> 最小可运行路径只有 5 个模块：`loop.py → protocol.py → tools/base.py → session.py → context.py`；其它增强都不改核心接口，可以按需删除。
 
 ---
 
@@ -77,6 +92,14 @@ python -m agent --user alice --show-trace
 
 > 真实 LLM 走 `agent/llm.py` 的 `OpenAICompatibleLLM`：请求把「输出协议 + 全部工具 JSON Schema + 会话状态快照 + 历史摘要 + 最近对话」放进 messages，模型自主决定直接回答还是调用哪个工具，输出由 `agent/protocol.py` 解析。
 
+**生成真实模型运行记录**（多步工具调用 + 1 次解析纠错，写入 `docs/REAL_RUN.md`，只记录 model/base_url 与 trace，不含 Key）：
+
+```bash
+python scripts/record_real_run.py
+# 离线自检报告生成逻辑（不联网、桩模型，输出文件不要提交）
+python scripts/record_real_run.py --dry-run --output /tmp/real_run_dry.md
+```
+
 ### 1.4 存储后端与可选开关
 
 ```bash
@@ -100,7 +123,7 @@ python -m agent --help
 python -m unittest discover -v
 ```
 
-共 14 个测试文件、172 个用例，全部不联网、不依赖 API Key（LLM 客户端测试使用 `unittest.mock` 拦截 HTTP）。
+共 14 个测试文件、184 个用例，全部不联网、不依赖 API Key（LLM 客户端测试使用 `unittest.mock` 拦截 HTTP）。
 
 ---
 
@@ -122,7 +145,7 @@ python -m unittest discover -v
 | Context 过长的基础压缩 | `context.py` `maybe_compress` | 按完整轮次淘汰 → 抽取式摘要 → 摘要上限；工具结果渲染截断 |
 | 基本异常处理 | `loop.py`、`tools/base.py`、`llm.py` | 工具错误回喂 LLM 自纠；LLM 可重试错误退避；解析失败纠错；兜底不崩溃 |
 | 工具调用 trace / 执行日志 | `agent/trace.py` | 每 turn 一个 `trace_id`，内存事件 + `logs/trace.jsonl` |
-| 要求3：测试用例构建 | `tests/` | 172 个用例，见第 7 节 |
+| 要求3：测试用例构建 | `tests/` | 184 个用例，见第 7 节 |
 | 提交内容：README / AI Prompt 记录 | 本文件 + `docs/AI_PROMPTS.md` | 含系统设计与 memory 召回时机、放置方式 |
 | 加分项：工具超时控制 | `tools/base.py` `_execute_with_timeout` | 守护线程等待 `timeout_s`，超时返回 `timed_out=True` 的结构化错误并回喂 LLM |
 | 加分项：双存储后端 | `session.py` / `sqlite_store.py` | JSON 文件 + SQLite（WAL、事务、主键约束），同一接口可切换 |
@@ -157,10 +180,13 @@ mini-agent/
 │       ├── weather.py   # mock 天气
 │       ├── todo.py      # 会话级待办（有状态、非幂等）
 │       └── read_docs.py # 读取 docs/kb（防路径穿越）
-├── tests/               # 14 个测试文件，172 个用例
+├── scripts/
+│   └── record_real_run.py # 用真实 LLM 跑固定场景并生成 docs/REAL_RUN.md（不含 Key）
+├── tests/               # 14 个测试文件，184 个用例
 ├── docs/
 │   ├── architecture.md  # 架构设计题（第 4 题）
 │   ├── AI_PROMPTS.md    # AI Prompt 与问题解决记录
+│   ├── REAL_RUN.md      # 真实模型运行记录（需本机配置 Key 后由脚本生成）
 │   └── kb/              # read_docs 工具使用的示例文档
 ├── .env.example         # 环境变量示例（不含真实 Key）
 └── .gitignore
@@ -273,17 +299,19 @@ sequenceDiagram
 - `validate_schema` 是自实现的轻量 JSON Schema 校验器：`type(object/string/integer/number/boolean/array/null)`、`required`、`properties`、`additionalProperties: false`、`enum`、`minimum/maximum`、`minLength/maxLength`、`minItems/maxItems`、`items`；错误信息形如 `参数校验失败: 缺少必填参数 'expression'`，直接作为工具结果喂回模型。
 - 所有失败路径统一返回 `ToolResult(ok=False, error=...)`，`ToolResult.to_text()` 渲染为 `ERROR: ...`，**主循环不会因工具异常崩溃**。
 
-**工具超时**
+**工具超时与状态写隔离**
 
 - `ToolRegistry.execute` 把工具调用放到守护线程中执行，主线程最多等待 `ToolSpec.timeout_s`；超时后不再等待，返回 `ToolResult(ok=False, timed_out=True, error="工具执行超时（>Xs）: <name>")`，主循环把它当作普通工具失败喂回 LLM 自纠（模型可以换参数重试或说明失败）。
+- **状态写隔离（copy-on-write）**：运行时每次调用工具前把 `session.state` 深拷贝一份传给 `ToolContext.state`；只有工具成功且未超时，才把副本提交回 `session.state`，超时/失败直接丢弃副本。因此超时后仍在后台运行的守护线程**只能改到自己的私有副本**，不会与同一 turn 后续工具并发写同一个 dict，也不会留下半截状态（`test_timed_out_tool_state_changes_are_discarded` 验证）。
+- 仍然存在的边界：Python 无法安全强杀线程，超时线程仍可能完成**外部世界**的副作用（例如真的发出了请求/下单）。因此有副作用的写工具必须带业务幂等键，这也是架构设计题中 `UNKNOWN` 状态的现实来源（详见 3.12 与 [docs/architecture.md](docs/architecture.md)）。
 - 幂等账本只缓存成功结果，超时/失败不会污染账本。
-- 已知限制：Python 无法安全强杀线程，超时后后台线程可能继续跑完；因此**有副作用的写工具必须带业务幂等键**，这也是架构设计题中 `UNKNOWN` 状态的现实来源（详见 3.12 与 [docs/architecture.md](docs/architecture.md)）。
 
 **幂等账本（衔接架构设计题）**
 
 - `ToolSpec.idempotent=False` 的工具（或 `Tool.is_write_call(arguments)` 返回 True 的操作，如 `todo` 的 add/complete）会被账本保护：幂等键 = `sha256(session_id | turn_id | tool_name | 规范化 JSON 参数)[:32]`。
-- 同一 turn 内重复调用命中账本时直接返回上次成功结果并标记 `deduped=True`，不重复产生副作用；新 turn 的同样操作是新的合理意图，会正常执行。
-- 只缓存成功结果；失败允许重试。跨进程的严格幂等需要业务侧幂等键兜底，详见 [docs/architecture.md](docs/architecture.md)。
+- **账本只存在内存中、按 turn 隔离**：`AgentRuntime` 每个 turn 新建一个 `turn_ledger` 传给工具调用，turn 结束即随栈帧丢弃；不写入 `session.state`、不落盘，因此不存在「只增不减 / 随会话无限增长 / 永远不会再命中」的问题。旧版本写入 `session.state["_idempotency"]` 的遗留数据会在下一轮开始时被清理。
+- 同一 turn 内重复调用命中账本时直接返回上次成功结果并标记 `deduped=True`，不重复产生副作用；新 turn 是新的账本，同样操作是合理的新意图，会正常执行。
+- 只缓存成功结果；失败允许重试。跨 turn / 跨进程的严格幂等需要业务侧幂等键兜底，详见 [docs/architecture.md](docs/architecture.md)。
 
 ### 3.6 Session 管理
 
@@ -347,6 +375,7 @@ sequenceDiagram
 | LLM 401 等不可重试错误 | 不重试，立即降级 | `llm_error` | 同上 |
 | 工具循环停不下来 | `max_steps` 截断 | `max_steps` | 「已达到最大工具调用步数…」 |
 | 未预期内部异常 | 最外层兜底捕获并记 `error` 事件 | `error` | 「处理过程中出现了内部错误」 |
+| 异常中断工具链（已写入 `assistant(tool_calls)` 但结果未齐） | 落盘前 `_repair_pending_tool_calls` 为缺失结果的 `call_id` 补一条 `ok=false` 的合成 `tool` 消息，保证历史不出现孤立工具调用 | `error` | 固定降级文案 |
 | 会话落盘失败 | 记 `persist_error`，内存状态照常返回 | 正常状态 | 正常回答 |
 
 所有非 `completed` 的 turn 也会向 `session.messages` 追加一条 assistant 兜底消息，保证历史完整、下一轮可继续对话。
@@ -355,14 +384,16 @@ sequenceDiagram
 
 每个 turn 生成 `trace_id`（`trace_xxx`）与 `turn_id`，事件同时保存在 `Tracer.events`（供 CLI `/trace`、测试断言）并追加写入 `logs/trace.jsonl`：
 
-`turn_start` → `llm_request` → `llm_returned` / `llm_error`（含 attempt、retryable）→ `llm_response`（action、thought、tool_calls、raw_preview）→ `parse_error` → `tool_call`（call_id、tool、arguments）→ `tool_result`（call_id、ok、deduped、timed_out、duration_ms、output、error）→ `max_steps_reached` / `error` / `persist_error` → `turn_end`（status、steps、duration_ms、tool_calls）。
+`turn_start`（含 model、base_url）→ `llm_request`（含 attempt、model、base_url、message_count、chars）→ `llm_returned` / `llm_error`（含 attempt、retryable）→ `llm_response`（action、thought、tool_calls、raw_preview）→ `parse_error` → `tool_call`（call_id、tool、arguments）→ `tool_result`（call_id、ok、deduped、timed_out、duration_ms、output、error）→ `max_steps_reached` / `error` / `persist_error` → `turn_end`（status、steps、duration_ms、tool_calls）。
 
-`tool_call` 与 `tool_result` 通过 `call_id` 关联；每次 LLM 尝试都会记录一条 `llm_request`（含 attempt、message_count、chars）；日志不包含任何 API Key、Authorization 头或请求体。
+`tool_call` 与 `tool_result` 通过 `call_id` 关联；每次 LLM 尝试都会记录一条 `llm_request`；`model` 取客户端配置的模型名（桩模型记类名），`base_url` 只记服务地址，**不记录 API Key、Authorization 头或请求体**。真实模型的运行样例见 [docs/REAL_RUN.md](docs/REAL_RUN.md)。
 
 ### 3.11 并发安全与一致性
 
-- **同一会话串行**：`AgentRuntime` 为每个 `(user_id, session_id)` 维护一把 `RLock`，`run_turn` 整个 turn 在锁内执行。同一会话的并发请求不会交错写 `session.messages`、不会互相覆盖 `session.state`（待办/幂等账本）。
+- **同一会话串行**：`AgentRuntime` 为每个 `(user_id, session_id)` 维护一把 `RLock`，`run_turn` 整个 turn 在锁内执行。同一会话的并发请求不会交错写 `session.messages`、不会互相覆盖 `session.state`（待办等状态）。
 - **不同会话并行**：锁按会话划分而不是全局锁，用户 A 的窗口 1 与窗口 2、或不同用户的会话可以同时推理与执行工具（`tests/test_concurrency.py` 用门闩验证：会话 A 等会话 B 先完成，若是全局锁会等到超时）。
+- **锁条目会回收**：会话锁用引用计数管理（先计数再等锁，释放后计数为 0 即从 `_session_locks` 删除），长期运行不会让锁字典无限增长。
+- **工具状态写隔离**：工具拿到的是 `session.state` 的深拷贝，成功且未超时才提交回会话，超时线程无法与后续工具并发写同一个 dict（见 3.5）。
 - **存储层**：`SessionStore` 用 `RLock` 保护缓存与原子写；`save` 先写临时文件再 `os.replace`，读方不会看到半截 JSON。
 - **边界**：锁是**进程内**的。多实例部署时同一会话可能落到不同实例，需要分布式锁（如 Redis `SET NX PX` + 续租）或把会话路由到固定实例（sticky session）；同时账本也要升级为 Redis/DB 权威账本（见架构设计题 4.2 / 4.3）。
 
@@ -373,8 +404,9 @@ sequenceDiagram
 - **确定性抽取式摘要（默认）**：不额外调用 LLM，可预测、可测试；需要更高质量时可通过 `--llm-summary` / 注入 `LLMSummarizer` 启用 LLM 摘要，失败自动回退抽取式。
 - **存储后端可选**：默认 JSON 文件存储，便于本地运行与演示；`--store sqlite` 可切换到 SQLite（WAL + 原子 upsert），两者接口一致；生产可再替换为 Redis（热会话）+ MySQL/Postgres（持久化），`SessionStore` 接口不变。
 - **并发范围**：会话锁只在单进程内生效，跨进程/多实例需要分布式锁或 sticky session。
-- **幂等范围**：账本在 `session.state` 中，只保证同一 turn 内重复调用去重；跨进程/跨 turn 的严格幂等依赖业务后端幂等键，架构题文档给出了完整方案。
-- **工具超时**：已通过守护线程 + `timeout_s` 实现超时返回 `timed_out=True`；但 Python 线程无法安全强杀，超时后工作线程仍可能继续执行并完成副作用。因此有副作用的工具必须带业务幂等键，生产环境应把工具放到可取消的子进程/异步任务中，并配合第 4 题的 `UNKNOWN` 状态对账。
+- **幂等范围**：账本只存在于当前 turn 的内存中（`turn_ledger`，不写 `session.state`、不落盘），只保证同一 turn 内重复调用去重；跨 turn / 跨进程的严格幂等依赖业务后端幂等键，架构题文档给出了完整方案。
+- **工具超时**：已通过守护线程 + `timeout_s` 实现超时返回 `timed_out=True`，并通过「工具只拿 `session.state` 深拷贝、成功未超时才提交」消除了超时线程并发写会话状态的风险；但 Python 线程无法安全强杀，超时线程仍可能完成外部世界的副作用。因此有副作用的工具必须带业务幂等键，生产环境应把工具放到可取消的子进程/异步任务中，并配合第 4 题的 `UNKNOWN` 状态对账。
+- **真实模型验证**：仓库内单元测试全部离线（ScriptedLLM / mock），不构成「真实模型跑过」的证据；`scripts/record_real_run.py` 会在本机配置 Key 后跑一次真实多步工具调用 + 1 次注入解析纠错，并把 trace 摘要写入 [docs/REAL_RUN.md](docs/REAL_RUN.md)。当前环境没有可用 Key，该文件在运行脚本前只是占位说明（不伪造运行结果）。
 - **mock 工具**：`search`、`weather` 为 mock 数据，不访问外网；`read_docs` 读取本地 `docs/kb`。
 - **规则桩不是 LLM**：`RuleBasedLLM` 只在没有配置 API Key 时用于离线演示，真实路径是 `OpenAICompatibleLLM`。
 
@@ -414,17 +446,17 @@ sequenceDiagram
 
 | 测试文件 | 用例数 | 覆盖内容 |
 | --- | --- | --- |
-| `tests/test_protocol.py` | 25 | 最终回答 / 单工具 / 多工具解析、代码块、`<think>`、arguments 字符串、单对象 `tool_call`、前后夹杂文字、嵌套花括号、空输出 / 非 JSON / 缺字段 / 空回答 / 非法 arguments / 顶层非对象等错误 |
+| `tests/test_protocol.py` | 28 | 最终回答 / 单工具 / 多工具解析、代码块、`<think>`、arguments 字符串、单对象 `tool_call`、前后夹杂文字、嵌套花括号、大量未配平花括号/跨行孤立引号/平衡垃圾对象后的真实 JSON、空输出 / 非 JSON / 缺字段 / 空回答 / 非法 arguments / 顶层非对象等错误 |
 | `tests/test_calculator.py` | 13 | 四则与幂运算、函数与常量、除零、语法错误、代码注入与类型绕过拒绝、未知标识符、指数爆炸、无穷大、定义域错误、超长表达式 |
-| `tests/test_registry.py` | 20 | 默认 5 工具、重复/非法注册、未知工具、参数必须为对象、必填/类型/额外字段/枚举/最小值校验、内部异常与业务异常隔离、非幂等工具同 turn 去重、跨 turn 重新执行、不同参数不去重、幂等工具不缓存、嵌套数组校验 |
+| `tests/test_registry.py` | 21 | 默认 5 工具、重复/非法注册、未知工具、参数必须为对象、必填/类型/额外字段/枚举/最小值校验、内部异常与业务异常隔离、非幂等工具同 turn 去重、跨 turn 重新执行、不同参数不去重、幂等工具不缓存、嵌套数组校验、类型不匹配时不重复报 enum 错误 |
 | `tests/test_builtin_tools.py` | 16 | search 命中/无结果/top_k 边界；weather 今天明天/未知城市/非法 day；todo 增查改全流程/空列表/缺 content/越界/会话状态隔离；read_docs 成功/截断/路径穿越/不存在列可用文档 |
 | `tests/test_session_store.py` | 9 | 创建读取、重启后消息与状态恢复、按更新时间排序、跨用户隔离、非法 ID 拒绝、重复 ID、损坏文件与篡改检测、删除 |
 | `tests/test_sqlite_store.py` | 11 | SQLite 后端：创建读取、重开恢复、用户隔离、非法 ID、重复 ID、排序、删除、损坏/篡改行处理、多线程并发保存、与运行时集成 |
 | `tests/test_robustness.py` | 3 | fuzz：随机文本/变异 JSON 只产生合法解析结果或 `LLMParseError`；随机算式只返回结果或 `ToolExecutionError`，绝不抛出未预期异常 |
-| `tests/test_context.py` | 20 | 系统提示含协议/工具/状态快照；thought 仅当前 turn 可见；工具结果渲染与截断、失败标记；extra 纠错消息；未超预算不压缩；压缩淘汰完整轮次且摘要进入 system；不拆散工具调用对；摘要上限；单轮不压缩；摘要位置 |
-| `tests/test_loop.py` | 25 | 直接回复、单工具、多步循环、一次多工具；空输入；未知工具/参数错误/业务错误回喂 LLM；解析失败纠错成功与耗尽降级、纠错消息回显上次输出；重复 call_id 重新生成；首轮自动命名与自定义标题保留；max_steps；LLM 可重试重试成功/耗尽、不可重试不重试；未预期异常兜底；落盘失败不影响返回；trace 事件与 JSONL、thought 不落盘但进 trace、日志不泄露密钥 |
+| `tests/test_context.py` | 22 | 系统提示含协议/工具/状态快照；thought 仅当前 turn 可见；工具结果渲染与截断、失败标记；extra 纠错消息；未超预算不压缩；压缩淘汰完整轮次且摘要进入 system；不拆散工具调用对；摘要上限；单轮不压缩；摘要位置；`render_state` 通用渲染未知状态键且跳过 `_` 内部键 |
+| `tests/test_loop.py` | 30 | 直接回复、单工具、多步循环、一次多工具；空输入；未知工具/参数错误/业务错误回喂 LLM；解析失败纠错成功与耗尽降级、纠错消息回显上次输出；重复 call_id 重新生成；首轮自动命名与自定义标题保留；max_steps；LLM 可重试重试成功/耗尽、不可重试不重试；未预期异常兜底；落盘失败不影响返回；trace 事件与 JSONL、thought 不落盘但进 trace、日志不泄露密钥；trace 记录 model/base_url；异常中断时补齐孤立工具调用；超时工具状态修改被丢弃、成功工具状态提交；会话锁条目回收 |
 | `tests/test_followup.py` | 5 | 纯对话追问看到上一轮；带工具追问看到上一轮工具结果且不看到 thought；状态快照每轮注入；同用户两窗口消息/待办隔离；重启恢复会话并继续追问 |
-| `tests/test_idempotency.py` | 4 | 同 turn 重复写操作只执行一次且第二次 `deduped=True`；新 turn 同操作再次执行；不同参数都执行；幂等账本随会话持久化 |
+| `tests/test_idempotency.py` | 5 | 同 turn 重复写操作只执行一次且第二次 `deduped=True`；新 turn 同操作再次执行；不同参数都执行；幂等账本只在内存、不落盘、turn 结束释放；旧版持久化账本在下一轮被清理 |
 | `tests/test_concurrency.py` | 3 | 同一会话并发 turn 串行（LLM 最大并发为 1、历史不交错）；不同会话互不阻塞（门闩验证非全局锁）；存储多线程并发保存 |
 | `tests/test_integration.py` | 1 | 5 轮长对话端到端：触发压缩后摘要进入 system、待办快照实时准确、追问工具结果正确、重启后标题/摘要/状态恢复 |
 | `tests/test_llm_client.py` | 17 | 环境变量必填校验、字段读取与 endpoint、请求 payload 与鉴权头、列表 content、推理模型 `reasoning_content` 包装为 `<think>`、5xx/401/网络错误分类、异常体、错误信息不含 Key、`.env` 加载不覆盖已有变量、规则桩各意图与多意图、工具结果汇总 |
@@ -433,5 +465,5 @@ sequenceDiagram
 
 ```bash
 python -m unittest discover -v
-# Ran 172 tests ... OK
+# Ran 184 tests ... OK
 ```

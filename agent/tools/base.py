@@ -9,7 +9,8 @@ ToolRegistry.execute() 是主循环调用工具的唯一入口，统一负责：
 1. 未知工具 → 结构化错误（不抛异常，喂回 LLM 自纠）
 2. 参数 Schema 校验 → 结构化错误
 3. 幂等账本：对声明 idempotent=False 的工具，按
-   (session_id, turn_id, tool_name, 规范化参数) 生成幂等键，同一 turn 内重复调用只执行一次
+   (session_id, turn_id, tool_name, 规范化参数) 生成幂等键，同一 turn 内重复调用只执行一次。
+   账本由运行时按 turn 创建、只存在内存中，turn 结束即丢弃（不写入 session.state，不落盘）；
 4. 工具内部异常 → 捕获并转成 ToolResult(ok=False)，保证主循环永不因工具崩溃
 """
 
@@ -27,7 +28,6 @@ from ..errors import ToolExecutionError, ToolTimeoutError
 from ..models import ToolResult
 
 _NAME_RE = re.compile(r"^[a-z][a-z0-9_]{1,31}$")
-_MAX_IDEMPOTENCY_LEDGER = 200
 
 
 @dataclass(frozen=True)
@@ -49,7 +49,11 @@ class ToolSpec:
 class ToolContext:
     """单次工具调用的运行时上下文。
 
-    state 是当前会话的可变状态字典（Session.state），例如待办列表、幂等账本。
+    state 是当前会话状态（Session.state）的**深拷贝**：工具只修改这份私有副本，
+    成功且未超时后由运行时提交回 Session.state；超时/失败则丢弃。
+    这样超时后仍在后台运行的线程只能改到自己的副本，不会与同一 turn 后续工具并发写同一个 dict。
+
+    ledger 是当前 turn 的内存幂等账本（同 turn 多次调用共享），不落盘、不进入 session.state。
     """
 
     session_id: str
@@ -57,6 +61,7 @@ class ToolContext:
     turn_id: str
     call_id: str
     state: dict[str, Any] = field(default_factory=dict)
+    ledger: dict[str, Any] = field(default_factory=dict)
 
 
 class Tool(ABC):
@@ -91,6 +96,7 @@ def validate_schema(value: Any, schema: dict[str, Any], path: str = "arguments")
         return errors
 
     expected_type = schema.get("type")
+    type_ok = True
     if expected_type == "object":
         if not isinstance(value, dict):
             return [f"{path} 必须是对象"]
@@ -106,6 +112,7 @@ def validate_schema(value: Any, schema: dict[str, Any], path: str = "arguments")
             errors.extend(validate_schema(item, properties[key], f"{path}.{key}"))
     elif expected_type == "string":
         if not isinstance(value, str):
+            type_ok = False
             errors.append(f"{path} 必须是字符串")
         else:
             if "minLength" in schema and len(value) < schema["minLength"]:
@@ -116,19 +123,23 @@ def validate_schema(value: Any, schema: dict[str, Any], path: str = "arguments")
                 errors.append(f"{path} 必须是 {schema['enum']} 之一")
     elif expected_type == "integer":
         if isinstance(value, bool) or not isinstance(value, int):
+            type_ok = False
             errors.append(f"{path} 必须是整数")
         else:
             errors.extend(_check_range(value, schema, path))
     elif expected_type == "number":
         if isinstance(value, bool) or not isinstance(value, (int, float)):
+            type_ok = False
             errors.append(f"{path} 必须是数字")
         else:
             errors.extend(_check_range(value, schema, path))
     elif expected_type == "boolean":
         if not isinstance(value, bool):
+            type_ok = False
             errors.append(f"{path} 必须是布尔值")
     elif expected_type == "array":
         if not isinstance(value, list):
+            type_ok = False
             errors.append(f"{path} 必须是数组")
         else:
             if "minItems" in schema and len(value) < schema["minItems"]:
@@ -141,9 +152,11 @@ def validate_schema(value: Any, schema: dict[str, Any], path: str = "arguments")
                     errors.extend(validate_schema(item, item_schema, f"{path}[{index}]"))
     elif expected_type == "null":
         if value is not None:
+            type_ok = False
             errors.append(f"{path} 必须是 null")
 
-    if "enum" in schema and expected_type != "string" and value not in schema["enum"]:
+    # 类型已经不匹配时不再追加 enum 错误，避免同一条参数报两遍（例如给 string 传了 int）
+    if "enum" in schema and expected_type != "string" and type_ok and value not in schema["enum"]:
         errors.append(f"{path} 必须是 {schema['enum']} 之一")
     return errors
 
@@ -162,6 +175,8 @@ def build_idempotency_key(session_id: str, turn_id: str, tool_name: str, argumen
 
     注意：key 不包含随机 call_id / 时间戳，否则重试时无法命中；
     包含 turn_id 是为了允许用户在新的一轮里再次执行同样的写操作（例如再次添加同一条待办）。
+    账本本身只在当前 turn 的内存中存在（turn 结束即丢弃），因此 key 不需要跨 turn 稳定，
+    也不会随 session.state 持久化而无限增长。
     """
     canonical = json.dumps(arguments, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
     raw = f"{session_id}|{turn_id}|{tool_name}|{canonical}"
@@ -257,7 +272,7 @@ class ToolRegistry:
         key = ""
         if tool.is_write_call(arguments):
             key = build_idempotency_key(ctx.session_id, ctx.turn_id, name, arguments)
-            ledger = ctx.state.setdefault("_idempotency", {})
+            ledger = ctx.ledger
             cached = ledger.get(key)
             if isinstance(cached, dict) and "content" in cached:
                 return ToolResult(ok=True, content=str(cached["content"]), deduped=True)
@@ -278,6 +293,4 @@ class ToolRegistry:
             # 只缓存成功结果：失败（可能没产生副作用）允许重试；
             # 严格「超时后不重复写」需要后端幂等键兜底，见 docs/architecture.md
             ledger[key] = {"tool": name, "content": content}
-            while len(ledger) > _MAX_IDEMPOTENCY_LEDGER:
-                ledger.pop(next(iter(ledger)))
         return ToolResult(ok=True, content=content)

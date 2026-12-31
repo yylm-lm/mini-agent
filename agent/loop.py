@@ -16,9 +16,11 @@
 
 from __future__ import annotations
 
+import copy
 import threading
 import time
 import uuid
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -35,11 +37,49 @@ FALLBACK_MAX_STEPS = "已达到最大工具调用步数（{max_steps}），我�
 FALLBACK_LLM_ERROR = "抱歉，模型服务暂时不可用，请稍后再试。"
 FALLBACK_PARSE_ERROR = "抱歉，我暂时无法正确理解并处理这个请求，请换一种说法再试一次。"
 FALLBACK_INTERNAL_ERROR = "抱歉，处理过程中出现了内部错误，请稍后再试。"
+ORPHAN_TOOL_RESULT = "ERROR: 工具调用未完成（本轮执行被中断，未产生有效结果）"
 
 
 def _clip(value: Any, limit: int) -> str:
     text = str(value)
     return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _repair_pending_tool_calls(pending: list[Message]) -> list[Message]:
+    """保证落盘的每条 assistant(tool_calls) 后面都有与之一一对应的 tool 结果。
+
+    异常兜底路径下，pending 里可能已经追加了 assistant(tool_calls)，但工具结果还没来得及
+    追加就抛异常了；如果直接落盘，就会留下孤立的工具调用（后续压缩/回放都会困惑）。
+    这里为缺失结果的 call 补一条 ok=False 的合成 tool 消息。
+    """
+    repaired: list[Message] = []
+    index = 0
+    while index < len(pending):
+        message = pending[index]
+        repaired.append(message)
+        if message.role == "assistant" and message.tool_calls:
+            next_index = index + 1
+            present: set[str] = set()
+            while next_index < len(pending) and pending[next_index].role == "tool":
+                tool_message = pending[next_index]
+                repaired.append(tool_message)
+                present.add(tool_message.tool_call_id)
+                next_index += 1
+            for call in message.tool_calls:
+                if call.id not in present:
+                    repaired.append(
+                        Message(
+                            role="tool",
+                            content=ORPHAN_TOOL_RESULT,
+                            tool_name=call.name,
+                            tool_call_id=call.id,
+                            tool_ok=False,
+                        )
+                    )
+            index = next_index
+        else:
+            index += 1
+    return repaired
 
 
 @dataclass
@@ -98,30 +138,58 @@ class AgentRuntime:
         self.tracer = tracer or Tracer()
         self.config = config or AgentConfig()
         # 每个 (user_id, session_id) 一把可重入锁：同一会话的 turn 串行执行，
-        # 不同会话互不阻塞（避免同一会话并发写历史/状态导致消息交错或状态覆盖）
-        self._session_locks: dict[tuple[str, str], threading.RLock] = {}
+        # 不同会话互不阻塞（避免同一会话并发写历史/状态导致消息交错或状态覆盖）。
+        # 用引用计数管理：没有 turn 在使用时移除条目，避免长期运行后锁字典无限增长。
+        self._session_locks: dict[tuple[str, str], list[Any]] = {}
         self._session_locks_guard = threading.Lock()
 
-    def _lock_for(self, session: Session) -> threading.RLock:
+    @contextmanager
+    def _session_lock(self, session: Session):
         key = (session.user_id, session.id)
         with self._session_locks_guard:
-            lock = self._session_locks.get(key)
-            if lock is None:
-                lock = threading.RLock()
-                self._session_locks[key] = lock
-            return lock
+            entry = self._session_locks.get(key)
+            if entry is None:
+                entry = [threading.RLock(), 0]
+                self._session_locks[key] = entry
+            entry[1] += 1  # 先计数再等锁：等待中的线程也持有引用，避免锁被提前回收
+            lock = entry[0]
+        lock.acquire()
+        try:
+            yield
+        finally:
+            lock.release()
+            with self._session_locks_guard:
+                entry[1] -= 1
+                if entry[1] == 0 and self._session_locks.get(key) is entry:
+                    del self._session_locks[key]
+
+    def _llm_meta(self) -> tuple[str, str | None]:
+        """trace 用的模型元信息（不含任何密钥/请求头）。"""
+        model = getattr(self.llm, "model", None)
+        if not isinstance(model, str) or not model:
+            model = type(self.llm).__name__
+        base_url = getattr(self.llm, "base_url", None)
+        if not isinstance(base_url, str) or not base_url:
+            base_url = None
+        return model, base_url
 
     # ------------------------------------------------------------------ 主流程
     def run_turn(self, session: Session, user_input: str) -> TurnResult:
         if not isinstance(user_input, str) or not user_input.strip():
             raise ValueError("用户输入不能为空")
-        with self._lock_for(session):
+        with self._session_lock(session):
             return self._run_turn_locked(session, user_input.strip())
 
     def _run_turn_locked(self, session: Session, user_input: str) -> TurnResult:
         turn_id = f"turn_{uuid.uuid4().hex[:10]}"
         trace = self.tracer.start_trace(session_id=session.id, user_id=session.user_id, turn_id=turn_id)
-        trace.log("turn_start", user_input=_clip(user_input, 200))
+        model_name, base_url = self._llm_meta()
+        trace.log("turn_start", user_input=_clip(user_input, 200), model=model_name, base_url=base_url)
+
+        # 旧版本曾把幂等账本写进 session.state["_idempotency"]；现在账本只在内存按 turn 存在，
+        # 这里顺手清理历史遗留数据，避免继续随会话落盘。
+        session.state.pop("_idempotency", None)
+        turn_ledger: dict[str, Any] = {}
 
         pending: list[Message] = [Message(role="user", content=user_input)]
         tool_events: list[ToolEvent] = []
@@ -195,7 +263,7 @@ class AgentRuntime:
                     Message(role="assistant", content="", thought=response.thought, tool_calls=response.tool_calls)
                 )
                 for call in response.tool_calls:
-                    event = self._execute_tool_call(call, session, turn_id, step, trace)
+                    event = self._execute_tool_call(call, session, turn_id, step, trace, turn_ledger)
                     tool_events.append(event)
                     pending.append(
                         Message(
@@ -216,6 +284,8 @@ class AgentRuntime:
             answer = FALLBACK_INTERNAL_ERROR
             trace.log("error", step=steps or None, error=f"{type(exc).__name__}: {exc}")
 
+        # 异常/中断可能留下没有工具结果的 assistant(tool_calls)，落盘前补齐配对
+        pending = _repair_pending_tool_calls(pending)
         if status != "completed":
             pending.append(Message(role="assistant", content=answer))
 
@@ -255,11 +325,14 @@ class AgentRuntime:
         """调用 LLM，对可重试错误做指数退避；全部失败后抛出最后一次 LLMError。"""
         attempts = self.config.max_llm_retries + 1
         last_error: LLMError | None = None
+        model_name, base_url = self._llm_meta()
         for attempt in range(1, attempts + 1):
             trace.log(
                 "llm_request",
                 step=step,
                 attempt=attempt,
+                model=model_name,
+                base_url=base_url,
                 message_count=len(messages),
                 chars=sum(len(str(m.get("content", ""))) for m in messages),
             )
@@ -285,18 +358,32 @@ class AgentRuntime:
         raise last_error or LLMError("LLM 调用失败")
 
     def _execute_tool_call(
-        self, call: ToolCall, session: Session, turn_id: str, step: int, trace: TraceContext
+        self,
+        call: ToolCall,
+        session: Session,
+        turn_id: str,
+        step: int,
+        trace: TraceContext,
+        ledger: dict[str, Any],
     ) -> ToolEvent:
         trace.log("tool_call", step=step, call_id=call.id, tool=call.name, arguments=call.arguments)
+        # 状态写隔离（copy-on-write）：工具只拿到 session.state 的深拷贝，成功且未超时才提交回去。
+        # 超时后仍在后台运行的守护线程只能改到自己的副本，不会与同一 turn 后续工具并发写同一个 dict；
+        # 工具失败/超时也不会留下半截状态。
+        state_copy = copy.deepcopy(session.state)
         ctx = ToolContext(
             session_id=session.id,
             user_id=session.user_id,
             turn_id=turn_id,
             call_id=call.id,
-            state=session.state,
+            state=state_copy,
+            ledger=ledger,
         )
         started = time.perf_counter()
         result = self.registry.execute(call.name, call.arguments, ctx)
+        if result.ok and not result.timed_out:
+            session.state.clear()
+            session.state.update(state_copy)
         duration_ms = round((time.perf_counter() - started) * 1000, 2)
         output = result.to_text()
         trace.log(

@@ -63,14 +63,32 @@ def _clip(text: str, limit: int) -> str:
 
 
 def render_state(state: dict[str, Any]) -> str:
-    """把会话状态渲染成稳定的事实快照（目前主要是待办列表）。"""
+    """把会话状态渲染成稳定的事实快照。
+
+    - 已知结构（todos）做可读渲染；
+    - 其它非内部键（不以 _ 开头）按 key 排序做通用 JSON 渲染：
+      以后新增有状态工具时，不需要改 render_state 就能自动进入 system prompt。
+    """
+    lines: list[str] = []
     todos = state.get("todos") or []
     if not todos:
-        return "待办事项：无"
-    lines = ["待办事项："]
-    for index, item in enumerate(todos, start=1):
-        mark = "x" if item.get("done") else " "
-        lines.append(f"  {index}. [{mark}] {item.get('content', '')}")
+        lines.append("待办事项：无")
+    else:
+        lines.append("待办事项：")
+        for index, item in enumerate(todos, start=1):
+            if isinstance(item, dict):
+                mark = "x" if item.get("done") else " "
+                lines.append(f"  {index}. [{mark}] {item.get('content', '')}")
+            else:
+                lines.append(f"  {index}. {item}")
+    for key in sorted(state):
+        if key == "todos" or key.startswith("_"):
+            continue
+        try:
+            rendered = json.dumps(state[key], ensure_ascii=False, sort_keys=True)
+        except (TypeError, ValueError):
+            rendered = str(state[key])
+        lines.append(f"{key}: {_clip(rendered, 400)}")
     return "\n".join(lines)
 
 

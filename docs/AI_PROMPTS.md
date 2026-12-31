@@ -32,7 +32,7 @@
 
 > 为这个 Agent 主循环列出测试矩阵，按「正常路径 / 工具异常 / LLM 异常 / 解析异常 / 上下文压缩 / 会话隔离 / 追问 / 幂等」分类，每条给出输入、期望状态、期望 trace 事件。不要写测试代码，先给矩阵。
 
-用途：对照矩阵逐项落成测试文件（第三轮迭代后共 14 个文件、172 个用例）；补齐了「持久化失败不影响返回」「trace 不泄露密钥」「压缩不能拆散工具调用对」等容易被漏测的分支。
+用途：对照矩阵逐项落成测试文件（第四轮修复后共 14 个文件、184 个用例）；补齐了「持久化失败不影响返回」「trace 不泄露密钥」「压缩不能拆散工具调用对」等容易被漏测的分支。
 
 ### Prompt 7：以面试官视角做第二轮挑刺
 
@@ -45,6 +45,12 @@
 > 继续按生产标准挑刺：工具执行没有超时怎么办？会话存储只有 JSON 文件，并发写和查询怎么保证一致性？摘要只用规则抽取，模型能力浪费了怎么加 LLM 摘要又保证失败可回退？再补一轮随机 fuzz 测解析器和计算器，看看会不会崩。
 
 用途：促成第三轮迭代——工具守护线程超时（`timed_out`）、`SQLiteSessionStore`（WAL + 原子 upsert）、可选 `LLMSummarizer` 与自动回退、`tests/test_sqlite_store.py`（11 例）与 `tests/test_robustness.py`（3 个 fuzz 用例），见问题 16~19。
+
+### Prompt 9：按外部锐评逐条修复
+
+> 有人指出六个问题：① 幂等账本写进 session.state 且 key 含 turn_id，永远不复用、只增不减；② 超时守护线程仍可能写 session.state，与后续工具并发写同一个 dict；③ 缺少真实模型运行证据，trace 不记 model/base_url；④ 异常兜底可能落盘孤立的 assistant(tool_calls)；⑤ 范围膨胀，要讲清最小核心与加分项；⑥ 小刺：`_iter_balanced_objects` 最坏 O(n²)、`validate_schema` 类型不匹配重复报 enum、`render_state` 硬编码 todos、`_session_locks` 不回收。请逐条判断哪些是真问题，给出最小修复并补测试，不要用新功能掩盖问题。
+
+用途：第四轮修复——账本改为按 turn 的内存 `turn_ledger` 并清理旧持久化数据；工具状态改为深拷贝 + 成功提交（copy-on-write）；trace 记录 model/base_url；落盘前补齐孤立工具调用；README 增加「最小核心与加分项」；解析扫描改线性 + 兜底；enum 错误去重；`render_state` 通用化；会话锁引用计数回收。测试 184 例，见问题 20~25。
 
 ### Prompt 5：架构设计题（第 4 题）追问
 
@@ -178,15 +184,53 @@
 - **修复**：`execute` 中用 `warnings.catch_warnings()` 忽略 `SyntaxWarning`，捕获 `(SyntaxError, ValueError)` 统一转 `ToolValidationError`；`Pow` 求值前检查指数范围、并用 `bit_length()` 估算整数结果位数，超过 `MAX_RESULT_BITS=14000` 直接拒绝；`_MAX_LENGTH=200` 限制表达式长度。
 - **验证**：`tests/test_robustness.py` 用固定种子随机生成 300 条畸形输入喂给 `parse_llm_output` 与 `calculator`，断言不崩溃、要么返回合法结果要么抛受控异常。
 
+### 问题 20：幂等账本「只增不减、永不复用」（外部锐评指出）
+
+- **现象**：旧实现把账本放在 `session.state["_idempotency"]`，随会话持久化；键里又包含随机 `turn_id`，下一轮永远命不中，只能等超过 200 条后从最旧开始淘汰，等于把无用缓存永久写进会话文件。
+- **修复**：账本改为 `AgentRuntime` 每个 turn 新建的内存字典 `turn_ledger`，通过 `ToolContext.ledger` 传入 `ToolRegistry.execute`，turn 结束随栈帧丢弃；不再写入 `session.state`、不再落盘。旧会话里遗留的 `session.state["_idempotency"]` 在下一轮开始时清理。
+- **验证**：`test_idempotency_ledger_is_in_memory_only_and_not_persisted` 断言 turn 后内存态与落盘态都没有 `_idempotency`；`test_legacy_persisted_ledger_is_cleaned_on_next_turn` 验证旧数据清理；注册表单测改为显式传共享 `ledger` 验证同 turn 去重 / 新 turn 重新执行。
+
+### 问题 21：超时守护线程并发写 `session.state`（外部锐评指出）
+
+- **风险**：旧实现把 `session.state` 直接引用传给工具；超时后主循环继续执行同一 turn 的后续工具，而后台线程可能仍在修改同一个 dict（例如 `todo` 的 todos 列表），产生数据竞争或留下半截状态。
+- **修复**：运行时每次调用工具前 `copy.deepcopy(session.state)` 传给 `ToolContext.state`；只有 `result.ok and not result.timed_out` 时才把副本提交回 `session.state`，失败/超时丢弃副本。超时线程只能改自己的私有副本，从根上消除会话状态并发写。
+- **仍然存在的边界**：外部世界副作用（真的发了请求/下了单）无法靠副本消除，仍需业务幂等键；README「工具超时」与「已知限制」已写清。
+- **验证**：`test_timed_out_tool_state_changes_are_discarded` 用 `MutatingSlowTool` 先改 state 再睡过超时，等待后台线程结束后断言 `session.state` 与落盘状态均未被修改；`test_successful_tool_state_changes_are_committed` 验证成功工具状态正常提交。
+
+### 问题 22：trace 不记录模型信息、缺少真实模型证据（外部锐评指出）
+
+- **问题**：旧 trace 只有事件和耗时，看不出跑的是哪个模型/哪个服务；仓库里所有 `llm_request` 都来自桩模型或测试，面试官会问「真实 DeepSeek 跑过没有、解析失败过几次」。
+- **修复**：`turn_start` 与每条 `llm_request` 增加 `model` 与 `base_url`（来自 LLM 客户端属性，桩模型记类名；不记录 Key/请求头）。新增 `scripts/record_real_run.py`：真实模型跑「计算 + 天气」多步工具链和「待办」场景，第 1 次调用注入一次非 JSON 输出以验证解析纠错，把真实 trace 摘要写入 `docs/REAL_RUN.md`。
+- **诚实说明**：生成本仓库的环境没有可用 Key，且题目明确不要把 Key 提供给 AI，因此 `docs/REAL_RUN.md` 目前是占位说明，需用户在本机 `.env` 配好自己的 Key 后运行脚本生成真实记录；脚本支持 `--dry-run` 离线自检报告生成逻辑（已跑通，不提交 dry-run 结果）。
+- **验证**：`test_trace_records_model_and_base_url` 断言 trace 中 model/base_url 正确且无密钥。
+
+### 问题 23：异常兜底可能落盘孤立的 `assistant(tool_calls)`（外部锐评指出）
+
+- **现象**：主循环先把 `assistant(tool_calls)` 追加进 pending，再逐个执行工具并追加 tool 结果；如果 `_execute_tool_call` 或后续逻辑抛出未预期异常，pending 里会留下没有对应 tool 结果的工具调用，落盘后历史不配对。
+- **修复**：落盘前统一调用 `_repair_pending_tool_calls(pending)`：对每条 `assistant(tool_calls)`，检查紧随其后的 tool 消息是否覆盖所有 `call_id`，缺失的补一条 `ok=False` 的合成 tool 消息（`ORPHAN_TOOL_RESULT`）。压缩「不拆散工具调用对」的保证在异常路径也成立。
+- **验证**：`test_orphan_tool_call_is_repaired_on_unexpected_error` 替换 `_execute_tool_call` 使其抛异常，断言内存与落盘历史均为 `user → assistant(tool_calls) → tool(ok=false) → assistant(兜底)`，且 `tool_call_id` 对齐。
+
+### 问题 24：范围膨胀与「最小核心 vs 加分项」讲不清（外部锐评指出）
+
+- **处理**：README 顶部新增第 0 节「最小核心与加分项」，用表格把题目硬性要求、稳健性加固、加分项分开，并说明最小可运行路径只有 5 个模块、其它增强不改接口可按需删除；不再继续堆新功能，本轮只修真实问题并补证据脚本。
+
+### 问题 25：四个小刺（外部锐评指出）
+
+- **`_iter_balanced_objects` 最坏 O(n²)**：改为一次线性栈扫描得到所有配平区间（字符串内不配平，遇换行重置字符串状态以防孤立引号污染后续），仅对未配平的 `{` 走逐起点兜底扫描；保留孤立花括号/引号容错语义。新增 `test_many_unclosed_braces_before_real_json`、`test_stray_quote_reset_at_newline`、`test_balanced_garbage_object_before_real_json`。
+- **`validate_schema` 类型不匹配重复报 enum**：增加 `type_ok` 标记，类型已报错时不再追加 enum 错误；`test_enum_error_not_duplicated_when_type_mismatch` 断言只返回一条错误。
+- **`render_state` 硬编码 todos**：保留 todos 可读渲染，其它非 `_` 开头的状态键按 key 排序做通用 JSON 渲染，以后新增有状态工具无需改渲染函数；`RenderStateTest` 验证未知键渲染与 `_` 内部键过滤。
+- **`_session_locks` 字典永不回收**：改为引用计数（先计数再等锁，释放后计数为 0 即删除条目）；`test_session_locks_are_released_after_turns` 断言 turn 结束后字典为空。
+
 ---
 
 ## 3. AI 生成内容的复核方式
 
 - **逐行过代码**：所有 `agent/` 下代码按模块人工检查；重点检查边界条件（空输入、非法类型、bool 是 int 子类、除零、指数爆炸、路径穿越、ID 白名单）。
-- **测试驱动**：先列测试矩阵，再实现；172 个用例全部通过后才写文档。
+- **测试驱动**：先列测试矩阵，再实现；184 个用例全部通过后才写文档。
 - **反向验证**：故意用错误输入跑 demo（未知工具、错误参数、非 JSON 输出、LLM 抛错、磁盘写失败）确认降级路径与 trace 正确。
 - **第二轮加固**：完成第一版后，以「面试官会怎么挑刺」的视角重新审查，又修掉了孤立花括号漏解析、纠错不回显、`reasoning_content` 丢失、同会话并发交错、pending 膨胀、重复 `call_id` 六个问题，并补齐了并发测试与 5 轮长对话集成测试。
 - **第三轮迭代**：补上工具超时控制（守护线程 + `timed_out`）、可选 SQLite 存储后端、可选 LLM 摘要器（失败自动回退），并用固定种子 fuzz 测试解析器与计算器，修复了 `SyntaxWarning` 污染输出与超大整数结果两个问题；测试增至 14 个文件 172 例。
+- **第四轮修复（按外部锐评）**：账本改内存按 turn 隔离、工具状态 copy-on-write 消除超时并发写、trace 记 model/base_url、落盘前补齐孤立工具调用、解析扫描线性化、enum 错误去重、render_state 通用化、会话锁回收；新增真实运行记录脚本与 README「最小核心与加分项」，测试 184 例。
 - **安全复查**：全局搜索确认仓库没有任何真实 Key / Bearer Token；`.gitignore` 覆盖 `.env`、`data/`、`logs/`；`.env.example` 仅占位符。
 
 ---

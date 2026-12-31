@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import unittest
 
-from agent.context import ContextConfig, ContextManager, LLMSummarizer
+from agent.context import ContextConfig, ContextManager, LLMSummarizer, render_state
 from agent.llm import ScriptedLLM
 from agent.models import Message, ToolCall
 from agent.session import Session
@@ -309,6 +309,27 @@ class SummarizerHookTest(unittest.TestCase):
         self.assertEqual(result, "- 增量摘要")
         self.assertIn("旧摘要内容", llm.calls[0][1]["content"])
         self.assertIn("新问题", llm.calls[0][1]["content"])
+
+
+class RenderStateTest(unittest.TestCase):
+    def test_known_todos_and_unknown_keys_are_rendered(self) -> None:
+        text = render_state(
+            {
+                "todos": [{"content": "买牛奶", "done": False}],
+                "prefs": {"lang": "zh", "tone": "brief"},
+                "_internal": "不应出现",
+            }
+        )
+        self.assertIn("1. [ ] 买牛奶", text)
+        self.assertIn("prefs:", text)
+        self.assertIn('"lang": "zh"', text)
+        self.assertNotIn("_internal", text)
+
+    def test_empty_state_and_only_unknown_keys(self) -> None:
+        self.assertIn("待办事项：无", render_state({}))
+        text = render_state({"counter": 3})
+        self.assertIn("待办事项：无", text)
+        self.assertIn("counter: 3", text)
 
 
 if __name__ == "__main__":

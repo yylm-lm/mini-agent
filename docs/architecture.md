@@ -132,7 +132,7 @@ LLM 重试（④）和工具重试（③）因此被解耦：LLM 重试只发生
 ```
 
 - **超时 ≠ 失败**：超时进入 `UNKNOWN`，先按幂等键查询业务侧状态（订单是否已创建），确认未执行才重试；
-  - 对应到本仓库实现：`ToolRegistry.execute` 超时后返回 `ToolResult(timed_out=True)`，框架**不会**自动重放，而是把超时作为错误喂回 LLM 由模型决定下一步；因为 Python 线程无法强杀，写工具若在超时后仍完成，必须靠业务侧幂等键兜底。生产实现应把 `timed_out=True` 的写调用直接记为 `UNKNOWN` 并触发按 key 查询。
+  - 对应到本仓库实现：`ToolRegistry.execute` 超时后返回 `ToolResult(timed_out=True)`，框架**不会**自动重放，而是把超时作为错误喂回 LLM 由模型决定下一步；同时工具只拿到 `session.state` 的深拷贝，成功且未超时才提交回会话，所以超时线程不会并发写会话状态（但外部世界的副作用仍可能发生）。因为 Python 线程无法强杀，写工具若在超时后仍完成，必须靠业务侧幂等键兜底。生产实现应把 `timed_out=True` 的写调用直接记为 `UNKNOWN` 并触发按 key 查询。
 - **`FAILED_FINAL` 不重试**：业务规则拒绝、参数非法等重试也不会成功；
 - **`SUCCEEDED` 重放**：重复请求直接返回第一次的结果，不再执行。
 
@@ -253,13 +253,14 @@ LLM 请求本身是只读的，可以安全重试；但**工具调用一旦产�
 | 工具声明幂等性 | `ToolSpec.idempotent`，默认 `True`（内置工具显式声明），写工具 `todo` 为 `False` | `agent/tools/base.py`、`agent/tools/todo.py` |
 | 操作级幂等判定 | `Tool.is_write_call(arguments)`：`todo` 的 `list` 不走账本，`add/complete` 走账本 | `agent/tools/base.py`、`agent/tools/todo.py` |
 | 框架幂等键 | `sha256(session_id \| turn_id \| tool_name \| 规范化参数)[:32]` | `tools/base.py::build_idempotency_key` |
-| 幂等账本 | `session.state["_idempotency"]`：命中直接返回上次成功结果并标记 `deduped=True`；只缓存成功结果；上限 200 条 | `tools/base.py::ToolRegistry.execute` |
+| 幂等账本 | 运行时按 turn 创建的**内存**字典 `turn_ledger`（不写 `session.state`、不落盘，turn 结束丢弃）：命中直接返回上次成功结果并标记 `deduped=True`；只缓存成功结果 | `agent/loop.py`、`tools/base.py::ToolRegistry.execute` |
 | call_id 追踪 | 运行时为每次调用补齐 `call_id`，`tool_call` / `tool_result` trace 通过它关联 | `agent/loop.py`、`agent/trace.py` |
 | LLM 重试 | 仅对 `retryable` 错误指数退避（默认 0.5s、1s），401 等立即失败；重试发生在产生 tool call 之前 | `agent/loop.py::_call_llm`、`agent/llm.py` |
 | 解析失败 | 不作为工具重试，追加 `[protocol_error]` 让模型重答，超限降级 | `agent/loop.py` |
-| 测试 | 同 turn 重复写只生效一次、新 turn 再次生效、不同参数不去重、账本持久化 | `tests/test_idempotency.py`、`tests/test_registry.py` |
+| 状态写隔离 | 工具拿到 `session.state` 深拷贝，成功且未超时才提交回会话，超时/失败丢弃副本 | `agent/loop.py::_execute_tool_call` |
+| 测试 | 同 turn 重复写只生效一次、新 turn 再次生效、不同参数不去重、账本仅内存不落盘、超时线程状态修改被丢弃 | `tests/test_idempotency.py`、`tests/test_registry.py`、`tests/test_loop.py` |
 
-**已知边界**（如实说明）：本仓库的账本是会话级的单进程实现，只解决「同一 turn 内重复调用 / 框架重试」的去重，不覆盖跨进程并发与「下游已成功但响应丢失」的场景；生产环境需要把账本换成 4.2 / 4.3 的 Redis + DB 权威账本，并要求业务接口自身支持幂等键。此外当前只缓存成功结果，失败后重试是 at-least-once，严格语义同样依赖业务侧幂等键兜底。
+**已知边界**（如实说明）：本仓库的账本只在当前 turn 的内存中（`turn_ledger`），是单进程实现，只解决「同一 turn 内重复调用 / 框架重试」的去重，不覆盖跨进程并发、跨 turn 重跑与「下游已成功但响应丢失」的场景；生产环境需要把账本换成 4.2 / 4.3 的 Redis + DB 权威账本，并要求业务接口自身支持幂等键。此外当前只缓存成功结果，失败后重试是 at-least-once，严格语义同样依赖业务侧幂等键兜底。
 
 ---
 

@@ -43,41 +43,73 @@ class LLMResponse:
         return "tool" if self.tool_calls else "final"
 
 
+def _scan_span(text: str, start: int) -> int:
+    """从 text[start]（'{'）开始做括号配平扫描，返回匹配的 '}' 下标；配不平返回 -1。"""
+    n = len(text)
+    depth = 0
+    in_string = False
+    escaped = False
+    for i in range(start, n):
+        current = text[i]
+        if in_string:
+            if escaped:
+                escaped = False
+            elif current == "\\":
+                escaped = True
+            elif current == '"':
+                in_string = False
+            continue
+        if current == '"':
+            in_string = True
+        elif current == "{":
+            depth += 1
+        elif current == "}":
+            depth -= 1
+            if depth == 0:
+                return i
+    return -1
+
+
 def _iter_balanced_objects(text: str) -> Iterator[str]:
     """从文本中依次找出所有括号配平的 {...} 片段（正确处理字符串与转义）。
 
-    对每一个 '{' 位置独立尝试配平，而不是从第一个 '{' 失败后直接放弃：
-    模型输出里可能先出现孤立的花括号（例如解释文字 "用 { 表示对象"），
-    如果只从第一个 '{' 扫描到文本末尾都不配平就 return，会漏掉后面真正的 JSON。
+    正常输入走一次线性扫描：用栈配对每个 '{' 与 '}'，得到所有配平区间（O(n)），
+    避免对每个 '{' 都从当前位置重新扫到末尾（原实现最坏 O(n²)）。
+    JSON 字符串不允许裸换行，因此扫描时遇到换行会重置字符串状态，
+    防止前面一个孤立引号把后面整段文本都当成字符串。
+    若仍有未配平的 '{'（例如同一行里有孤立引号导致快速扫描漏掉后面的 JSON），
+    再只对这些起点做逐起点兜底扫描，保证「孤立花括号/引号不影响后续 JSON 提取」的鲁棒性。
     只做扫描，不保证是合法 JSON；调用方逐个尝试 json.loads。
     """
-    n = len(text)
-    for start, ch in enumerate(text):
-        if ch != "{":
+    stack: list[int] = []
+    spans: dict[int, int] = {}
+    in_string = False
+    escaped = False
+    for i, ch in enumerate(text):
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+            elif ch == "\n":
+                in_string = False
             continue
-        depth = 0
-        in_string = False
-        escaped = False
-        end = -1
-        for i in range(start, n):
-            current = text[i]
-            if in_string:
-                if escaped:
-                    escaped = False
-                elif current == "\\":
-                    escaped = True
-                elif current == '"':
-                    in_string = False
-                continue
-            if current == '"':
-                in_string = True
-            elif current == "{":
-                depth += 1
-            elif current == "}":
-                depth -= 1
-                if depth == 0:
-                    end = i
-                    break
+        if ch == '"':
+            in_string = True
+        elif ch == "{":
+            stack.append(i)
+        elif ch == "}" and stack:
+            spans[stack.pop()] = i
+
+    for start in sorted(spans):
+        yield text[start : spans[start] + 1]
+
+    for start, ch in enumerate(text):
+        if ch != "{" or start in spans:
+            continue
+        end = _scan_span(text, start)
         if end != -1:
             yield text[start : end + 1]
 

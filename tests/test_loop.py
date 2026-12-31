@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import json
+import time
 import unittest
 
 from agent.errors import LLMError, SessionStorageError
-from agent.llm import LLMClient
+from agent.llm import LLMClient, ScriptedLLM
 from agent.loop import FALLBACK_INTERNAL_ERROR, FALLBACK_LLM_ERROR, FALLBACK_MAX_STEPS, FALLBACK_PARSE_ERROR
+from agent.tools import Tool, ToolSpec
 from tests.helpers import AgentTestCase, AlwaysFailLLM, FlakyLLM, SlowTool, final, multi_tool, tool
 
 
@@ -344,6 +346,103 @@ class LoopTraceTest(AgentTestCase):
         raw_log = (self.root / "trace.jsonl").read_text(encoding="utf-8")
         self.assertNotIn("Authorization", raw_log)
         self.assertNotIn("Bearer", raw_log)
+
+
+class NamedLLM(ScriptedLLM):
+    """带 model/base_url 属性的桩模型，用于验证 trace 记录模型元信息。"""
+
+    model = "deepseek-chat"
+    base_url = "https://api.deepseek.com/v1"
+
+
+class MutatingSlowTool(Tool):
+    """先改 ctx.state 再睡过超时时间：验证超时线程只能改到私有副本。"""
+
+    spec = ToolSpec(
+        name="mutator",
+        description="修改状态后超时（测试状态隔离）",
+        parameters={"type": "object", "properties": {}, "additionalProperties": False},
+        timeout_s=0.05,
+    )
+
+    def execute(self, arguments, ctx):
+        ctx.state.setdefault("todos", []).append({"content": "超时线程写的", "done": False})
+        ctx.state["leaked"] = True
+        time.sleep(0.4)
+        return "done"
+
+
+class LoopRobustnessTest(AgentTestCase):
+    def test_orphan_tool_call_is_repaired_on_unexpected_error(self) -> None:
+        self.make_runtime([tool("calculator", expression="1+1"), final("不会走到")])
+        session = self.new_session()
+
+        def boom(*args, **kwargs):
+            raise RuntimeError("模拟工具执行阶段崩溃")
+
+        self.runtime._execute_tool_call = boom  # type: ignore[method-assign]
+        result = self.runtime.run_turn(session, "算一下 1+1")
+
+        self.assertEqual(result.status, "error")
+        self.assertEqual(result.answer, FALLBACK_INTERNAL_ERROR)
+        # assistant(tool_calls) 后必须紧跟对应的 tool 结果，不能落盘孤立调用
+        self.assertEqual([m.role for m in session.messages], ["user", "assistant", "tool", "assistant"])
+        assistant_call = session.messages[1]
+        tool_message = session.messages[2]
+        self.assertEqual(tool_message.tool_call_id, assistant_call.tool_calls[0].id)
+        self.assertEqual(tool_message.tool_name, "calculator")
+        self.assertFalse(tool_message.tool_ok)
+        self.assertIn("未完成", tool_message.content)
+        # 落盘后的历史同样配对完整
+        reloaded = self.store.get("alice", session.id)
+        self.assertEqual([m.role for m in reloaded.messages], ["user", "assistant", "tool", "assistant"])
+        self.assertEqual(reloaded.messages[2].tool_call_id, reloaded.messages[1].tool_calls[0].id)
+
+    def test_timed_out_tool_state_changes_are_discarded(self) -> None:
+        self.registry.register(MutatingSlowTool())
+        self.make_runtime([tool("mutator"), final("工具超时了")])
+        session = self.new_session()
+        result = self.runtime.run_turn(session, "试试会超时的工具")
+
+        self.assertEqual(result.status, "completed")
+        self.assertTrue(result.tool_events[0].timed_out)
+        # 给后台线程足够时间跑完：它改的是私有副本，不应污染 session.state
+        time.sleep(0.5)
+        self.assertNotIn("leaked", session.state)
+        self.assertNotIn("todos", session.state)
+        reloaded = self.store.get("alice", session.id)
+        self.assertNotIn("leaked", reloaded.state)
+        self.assertNotIn("todos", reloaded.state)
+
+    def test_successful_tool_state_changes_are_committed(self) -> None:
+        self.make_runtime([tool("todo", action="add", content="买牛奶"), final("记好了")])
+        session = self.new_session()
+        self.runtime.run_turn(session, "记个待办：买牛奶")
+        self.assertEqual(session.state["todos"][0]["content"], "买牛奶")
+        self.assertEqual(self.store.get("alice", session.id).state["todos"][0]["content"], "买牛奶")
+
+    def test_trace_records_model_and_base_url(self) -> None:
+        self.make_runtime(llm=NamedLLM([final("ok")]))
+        session = self.new_session()
+        self.runtime.run_turn(session, "你好")
+
+        turn_start = self.tracer.events_of_type("turn_start")[0]
+        self.assertEqual(turn_start.data["model"], "deepseek-chat")
+        self.assertEqual(turn_start.data["base_url"], "https://api.deepseek.com/v1")
+        request = self.tracer.events_of_type("llm_request")[0]
+        self.assertEqual(request.data["model"], "deepseek-chat")
+        self.assertEqual(request.data["base_url"], "https://api.deepseek.com/v1")
+        # trace 中不能出现密钥
+        raw_log = (self.root / "trace.jsonl").read_text(encoding="utf-8")
+        self.assertNotIn("api_key", raw_log.lower())
+        self.assertNotIn("Bearer", raw_log)
+
+    def test_session_locks_are_released_after_turns(self) -> None:
+        self.make_runtime([final("ok"), final("ok2")])
+        session = self.new_session()
+        self.runtime.run_turn(session, "第一轮")
+        self.runtime.run_turn(session, "第二轮")
+        self.assertEqual(self.runtime._session_locks, {})
 
 
 if __name__ == "__main__":

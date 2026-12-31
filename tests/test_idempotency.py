@@ -63,15 +63,27 @@ class IdempotencyEndToEndTest(AgentTestCase):
         self.assertEqual(len(session.state["todos"]), 2)
         self.assertTrue(all(not e.deduped for e in result.tool_events))
 
-    def test_idempotency_ledger_persisted_in_session_state(self) -> None:
+    def test_idempotency_ledger_is_in_memory_only_and_not_persisted(self) -> None:
         self.make_runtime([tool("todo", action="add", content="买牛奶"), final("ok")])
         session = self.new_session()
         self.runtime.run_turn(session, "记个待办：买牛奶")
 
-        self.assertIn("_idempotency", session.state)
-        self.assertEqual(len(session.state["_idempotency"]), 1)
+        # 账本只在当前 turn 的内存里；turn 结束即丢弃，不写进 session.state，也不落盘
+        self.assertNotIn("_idempotency", session.state)
         reloaded = self.store.get("alice", session.id)
-        self.assertEqual(reloaded.state["_idempotency"], session.state["_idempotency"])
+        self.assertNotIn("_idempotency", reloaded.state)
+        # 运行时也不持有已结束 turn 的账本（只有会话锁字典，且应已回收）
+        self.assertEqual(self.runtime._session_locks, {})
+
+    def test_legacy_persisted_ledger_is_cleaned_on_next_turn(self) -> None:
+        # 兼容旧版本写进 session.state 的 _idempotency：下一轮开始时清理，避免继续随会话增长
+        session = self.new_session()
+        session.state["_idempotency"] = {"old_key": {"tool": "todo", "content": "旧账本"}}
+        self.make_runtime([final("ok")])
+        self.runtime.run_turn(session, "你好")
+
+        self.assertNotIn("_idempotency", session.state)
+        self.assertNotIn("_idempotency", self.store.get("alice", session.id).state)
 
 
 if __name__ == "__main__":

@@ -76,8 +76,15 @@ class CounterTool(Tool):
         return f"count={ctx.state['count']}"
 
 
-def ctx(state: dict | None = None) -> ToolContext:
-    return ToolContext(session_id="sess_1", user_id="u", turn_id="turn_1", call_id="call_1", state=state if state is not None else {})
+def ctx(state: dict | None = None, ledger: dict | None = None) -> ToolContext:
+    return ToolContext(
+        session_id="sess_1",
+        user_id="u",
+        turn_id="turn_1",
+        call_id="call_1",
+        state=state if state is not None else {},
+        ledger=ledger if ledger is not None else {},
+    )
 
 
 class RegistryTest(unittest.TestCase):
@@ -171,19 +178,24 @@ class RegistryTest(unittest.TestCase):
     def test_non_idempotent_tool_dedupes_within_same_turn(self) -> None:
         self.registry.register(CounterTool())
         state: dict = {}
-        first = self.registry.execute("counter", {"step": 1}, ctx(state))
-        second = self.registry.execute("counter", {"step": 1}, ctx(state))
+        ledger: dict = {}
+        first = self.registry.execute("counter", {"step": 1}, ctx(state, ledger))
+        second = self.registry.execute("counter", {"step": 1}, ctx(state, ledger))
         self.assertTrue(first.ok and second.ok)
         self.assertFalse(first.deduped)
         self.assertTrue(second.deduped)
         self.assertEqual(state["count"], 1)
         self.assertEqual(second.content, first.content)
+        self.assertEqual(len(ledger), 1)
+        self.assertNotIn("_idempotency", state)
 
     def test_non_idempotent_tool_runs_again_in_new_turn(self) -> None:
         self.registry.register(CounterTool())
         state: dict = {}
-        self.registry.execute("counter", {"step": 1}, ctx(state))
-        other_turn = ToolContext(session_id="sess_1", user_id="u", turn_id="turn_2", call_id="call_2", state=state)
+        self.registry.execute("counter", {"step": 1}, ctx(state, {}))
+        other_turn = ToolContext(
+            session_id="sess_1", user_id="u", turn_id="turn_2", call_id="call_2", state=state, ledger={}
+        )
         result = self.registry.execute("counter", {"step": 1}, other_turn)
         self.assertFalse(result.deduped)
         self.assertEqual(state["count"], 2)
@@ -191,18 +203,25 @@ class RegistryTest(unittest.TestCase):
     def test_non_idempotent_tool_different_args_not_deduped(self) -> None:
         self.registry.register(CounterTool())
         state: dict = {}
-        self.registry.execute("counter", {"step": 1}, ctx(state))
-        result = self.registry.execute("counter", {"step": 2}, ctx(state))
+        ledger: dict = {}
+        self.registry.execute("counter", {"step": 1}, ctx(state, ledger))
+        result = self.registry.execute("counter", {"step": 2}, ctx(state, ledger))
         self.assertFalse(result.deduped)
         self.assertEqual(state["count"], 2)
 
     def test_idempotent_tool_not_cached(self) -> None:
         state: dict = {}
-        first = self.registry.execute("echo", {"text": "hi"}, ctx(state))
-        second = self.registry.execute("echo", {"text": "hi"}, ctx(state))
+        ledger: dict = {}
+        first = self.registry.execute("echo", {"text": "hi"}, ctx(state, ledger))
+        second = self.registry.execute("echo", {"text": "hi"}, ctx(state, ledger))
         self.assertFalse(first.deduped)
         self.assertFalse(second.deduped)
+        self.assertEqual(ledger, {})
         self.assertNotIn("_idempotency", state)
+
+    def test_enum_error_not_duplicated_when_type_mismatch(self) -> None:
+        errors = validate_schema(123, {"type": "string", "enum": ["a", "b"]})
+        self.assertEqual(errors, ["arguments 必须是字符串"])
 
     def test_tool_timeout_returns_structured_error(self) -> None:
         self.registry.register(SlowTool())
