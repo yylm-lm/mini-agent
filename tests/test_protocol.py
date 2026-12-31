@@ -77,6 +77,21 @@ class ProtocolParseTest(unittest.TestCase):
         resp = parse_llm_output(raw)
         self.assertEqual(resp.final_answer, "a {b} c")
 
+    def test_stray_brace_before_real_json(self) -> None:
+        # 解释文字里先出现一个不配平的 '{'，后面才是真正的 JSON
+        raw = '说明：用 { 表示对象，实际输出：{"final_answer": "ok"}'
+        self.assertEqual(parse_llm_output(raw).final_answer, "ok")
+
+    def test_stray_unclosed_quote_before_real_json(self) -> None:
+        raw = '注意 "{ 这个引号没有闭合，然后 {"final_answer": "ok"}'
+        self.assertEqual(parse_llm_output(raw).final_answer, "ok")
+
+    def test_escaped_quotes_and_braces_in_string(self) -> None:
+        raw = '前缀 {"thought": "他说 \\"hi\\" } 结束", "final_answer": "ok"}'
+        resp = parse_llm_output(raw)
+        self.assertEqual(resp.thought, '他说 "hi" } 结束')
+        self.assertEqual(resp.final_answer, "ok")
+
     def test_tool_calls_win_over_final_answer(self) -> None:
         raw = json.dumps(
             {"tool_calls": [{"name": "calculator", "arguments": {"expression": "1+1"}}], "final_answer": "多余字段"},

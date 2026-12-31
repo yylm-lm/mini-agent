@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import threading
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -95,13 +96,28 @@ class AgentRuntime:
         self.context = context or ContextManager()
         self.tracer = tracer or Tracer()
         self.config = config or AgentConfig()
+        # 每个 (user_id, session_id) 一把可重入锁：同一会话的 turn 串行执行，
+        # 不同会话互不阻塞（避免同一会话并发写历史/状态导致消息交错或状态覆盖）
+        self._session_locks: dict[tuple[str, str], threading.RLock] = {}
+        self._session_locks_guard = threading.Lock()
+
+    def _lock_for(self, session: Session) -> threading.RLock:
+        key = (session.user_id, session.id)
+        with self._session_locks_guard:
+            lock = self._session_locks.get(key)
+            if lock is None:
+                lock = threading.RLock()
+                self._session_locks[key] = lock
+            return lock
 
     # ------------------------------------------------------------------ 主流程
     def run_turn(self, session: Session, user_input: str) -> TurnResult:
         if not isinstance(user_input, str) or not user_input.strip():
             raise ValueError("用户输入不能为空")
-        user_input = user_input.strip()
+        with self._lock_for(session):
+            return self._run_turn_locked(session, user_input.strip())
 
+    def _run_turn_locked(self, session: Session, user_input: str) -> TurnResult:
         turn_id = f"turn_{uuid.uuid4().hex[:10]}"
         trace = self.tracer.start_trace(session_id=session.id, user_id=session.user_id, turn_id=turn_id)
         trace.log("turn_start", user_input=_clip(user_input, 200))
@@ -114,18 +130,13 @@ class AgentRuntime:
         correction: str | None = None
         parse_failures = 0
         started = time.perf_counter()
+        is_first_turn = len(session.messages) == 0
 
         try:
             for step in range(1, self.config.max_steps + 1):
                 steps = step
                 extra = [{"role": "user", "content": f"[protocol_error] {correction}"}] if correction else None
                 messages = self.context.build(session, pending, self.registry.specs(), extra=extra)
-                trace.log(
-                    "llm_request",
-                    step=step,
-                    message_count=len(messages),
-                    chars=sum(len(str(m.get("content", ""))) for m in messages),
-                )
 
                 # ---- Step two: 调用 LLM ----
                 try:
@@ -146,14 +157,20 @@ class AgentRuntime:
                         status = "parse_error"
                         answer = FALLBACK_PARSE_ERROR
                         break
+                    # 回显模型上一条输出的开头，帮助它定位自己错在哪（否则模型看不到自己的错误输出）
                     correction = (
-                        f"你上一条输出无法解析：{exc}。请只输出一个符合协议的 JSON 对象，不要包含其他文字。"
+                        f"你上一条输出无法解析为合法协议：{exc}。"
+                        f"你上一条输出的开头是：{_clip(raw, 200)}。"
+                        "请只输出一个符合协议的 JSON 对象，不要包含其他文字。"
                     )
                     continue
 
-                for index, call in enumerate(response.tool_calls):
-                    if not call.id:
+                # 为每次工具调用分配唯一 call_id：缺失、格式不符或模型重复给出相同 id 时重新生成
+                seen_call_ids: set[str] = set()
+                for call in response.tool_calls:
+                    if not call.id.startswith("call_") or call.id in seen_call_ids:
                         call.id = f"call_{uuid.uuid4().hex[:10]}"
+                    seen_call_ids.add(call.id)
 
                 trace.log(
                     "llm_response",
@@ -206,6 +223,9 @@ class AgentRuntime:
             if message.role == "assistant" and message.thought:
                 message.thought = None
         session.messages.extend(pending)
+        # 首轮对话自动用用户第一句话命名会话（用户/CLI 自定义了标题则保留）
+        if is_first_turn and session.title in ("", "新会话"):
+            session.title = _clip(user_input, 24)
         session.updated_at = now_iso()
         try:
             self.store.save(session)
@@ -235,6 +255,13 @@ class AgentRuntime:
         attempts = self.config.max_llm_retries + 1
         last_error: LLMError | None = None
         for attempt in range(1, attempts + 1):
+            trace.log(
+                "llm_request",
+                step=step,
+                attempt=attempt,
+                message_count=len(messages),
+                chars=sum(len(str(m.get("content", ""))) for m in messages),
+            )
             started = time.perf_counter()
             try:
                 raw = self.llm.chat(messages)

@@ -37,6 +37,8 @@ class ContextBuildTest(unittest.TestCase):
             self.assertIn(f'"name": "{name}"', system)
         self.assertIn("1. [ ] 买牛奶", system)
         self.assertIn("2. [x] 写周报", system)
+        # 提示词注入防护：明确告知模型工具结果是不可信数据
+        self.assertIn("不可信的外部数据", system)
 
     def test_empty_state_rendered(self) -> None:
         messages = ContextManager().build(make_session(), [], self.specs)
@@ -187,6 +189,46 @@ class ContextCompressionTest(unittest.TestCase):
         manager = ContextManager(ContextConfig(max_history_chars=100, min_recent_messages=2))
         self.assertFalse(manager.maybe_compress(session))
         self.assertEqual(session.summarized_until, 0)
+
+    def test_pending_budget_compresses_older_tool_results(self) -> None:
+        session = make_session()
+        config = ContextConfig(tool_result_max_chars=800, max_pending_chars=1200, pending_old_tool_max_chars=100)
+        pending = [Message(role="user", content="多步查询")]
+        for i in range(4):
+            pending.append(
+                Message(
+                    role="assistant",
+                    content="",
+                    tool_calls=[ToolCall(name="search", arguments={"query": f"q{i}"}, id=f"c{i}")],
+                )
+            )
+            pending.append(
+                Message(
+                    role="tool",
+                    content=f"结果{i}-" + "x" * 600,
+                    tool_name="search",
+                    tool_call_id=f"c{i}",
+                    tool_ok=True,
+                )
+            )
+        messages = ContextManager(config).build(session, pending, self.specs)
+        tool_messages = [m["content"] for m in messages if m["content"].startswith("[tool_result]")]
+        self.assertEqual(len(tool_messages), 4)
+        self.assertIn("较早的工具结果已压缩", tool_messages[0])
+        self.assertIn("较早的工具结果已压缩", tool_messages[2])
+        # 最新一条工具结果始终完整保留
+        self.assertNotIn("已压缩", tool_messages[-1])
+        self.assertIn("x" * 600, tool_messages[-1])
+
+    def test_pending_under_budget_not_compressed(self) -> None:
+        session = make_session()
+        config = ContextConfig(tool_result_max_chars=800, max_pending_chars=10000)
+        pending = [
+            Message(role="user", content="查询"),
+            Message(role="tool", content="结果" * 300, tool_name="search", tool_call_id="c1", tool_ok=True),
+        ]
+        messages = ContextManager(config).build(session, pending, self.specs)
+        self.assertNotIn("较早的工具结果已压缩", messages[-1]["content"])
 
     def test_summary_placed_in_system_prompt_before_history(self) -> None:
         session = make_session()

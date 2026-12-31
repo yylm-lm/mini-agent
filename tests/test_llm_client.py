@@ -73,6 +73,36 @@ class OpenAIClientTest(unittest.TestCase):
         with mock.patch("urllib.request.urlopen", return_value=fake):
             self.assertEqual(client.chat([{"role": "user", "content": "hi"}]), "你好")
 
+    def test_endpoint_with_full_chat_completions_url(self) -> None:
+        client = OpenAICompatibleLLM(
+            api_key="k", model="m", base_url="https://example.com/v1/chat/completions"
+        )
+        self.assertEqual(client._endpoint(), "https://example.com/v1/chat/completions")
+
+    def test_reasoning_content_wrapped_as_think_and_parseable(self) -> None:
+        from agent.protocol import parse_llm_output
+
+        client = OpenAICompatibleLLM(api_key="k", model="deepseek-reasoner", base_url="https://example.com/v1")
+        fake = FakeResponse(
+            {
+                "choices": [
+                    {
+                        "message": {
+                            "content": '{"final_answer": "42"}',
+                            "reasoning_content": "先算 6 * 7",
+                        }
+                    }
+                ]
+            }
+        )
+        with mock.patch("urllib.request.urlopen", return_value=fake):
+            raw = client.chat([{"role": "user", "content": "6*7 等于多少"}])
+
+        self.assertTrue(raw.startswith("<think>先算 6 * 7</think>"))
+        resp = parse_llm_output(raw)
+        self.assertEqual(resp.thought, "先算 6 * 7")
+        self.assertEqual(resp.final_answer, "42")
+
     def test_http_5xx_is_retryable(self) -> None:
         client = OpenAICompatibleLLM(api_key="k", model="m", base_url="https://example.com/v1")
         error = urllib.error.HTTPError("https://example.com", 500, "server error", {}, io.BytesIO(b"oops"))

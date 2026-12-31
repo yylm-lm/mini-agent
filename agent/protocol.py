@@ -46,38 +46,40 @@ class LLMResponse:
 def _iter_balanced_objects(text: str) -> Iterator[str]:
     """从文本中依次找出所有括号配平的 {...} 片段（正确处理字符串与转义）。
 
+    对每一个 '{' 位置独立尝试配平，而不是从第一个 '{' 失败后直接放弃：
+    模型输出里可能先出现孤立的花括号（例如解释文字 "用 { 表示对象"），
+    如果只从第一个 '{' 扫描到文本末尾都不配平就 return，会漏掉后面真正的 JSON。
     只做扫描，不保证是合法 JSON；调用方逐个尝试 json.loads。
     """
     n = len(text)
-    start = text.find("{")
-    while start != -1:
+    for start, ch in enumerate(text):
+        if ch != "{":
+            continue
         depth = 0
         in_string = False
         escaped = False
         end = -1
         for i in range(start, n):
-            ch = text[i]
+            current = text[i]
             if in_string:
                 if escaped:
                     escaped = False
-                elif ch == "\\":
+                elif current == "\\":
                     escaped = True
-                elif ch == '"':
+                elif current == '"':
                     in_string = False
                 continue
-            if ch == '"':
+            if current == '"':
                 in_string = True
-            elif ch == "{":
+            elif current == "{":
                 depth += 1
-            elif ch == "}":
+            elif current == "}":
                 depth -= 1
                 if depth == 0:
                     end = i
                     break
-        if end == -1:
-            return
-        yield text[start : end + 1]
-        start = text.find("{", end + 1)
+        if end != -1:
+            yield text[start : end + 1]
 
 
 def _load_json_object(text: str) -> dict[str, Any]:

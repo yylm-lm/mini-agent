@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -84,6 +85,8 @@ class SessionStore:
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         self._cache: dict[tuple[str, str], Session] = {}
+        # 进程内线程安全：同一实例可能被多个线程/会话共享（跨进程并发需文件锁/数据库，见 README 限制）
+        self._lock = threading.RLock()
 
     # ---------- 路径与校验 ----------
     @staticmethod
@@ -100,17 +103,18 @@ class SessionStore:
 
     # ---------- CRUD ----------
     def create(self, user_id: str, title: str = "新会话", session_id: str | None = None) -> Session:
-        user_dir = self._user_dir(user_id)
-        user_dir.mkdir(parents=True, exist_ok=True)
-        if session_id is None:
-            session_id = f"sess_{uuid.uuid4().hex[:10]}"
-        else:
-            self._check_id(session_id, "session_id")
-            if (user_dir / f"{session_id}.json").exists():
-                raise SessionStorageError(f"会话 '{session_id}' 已存在")
-        session = Session(id=session_id, user_id=user_id, title=title.strip() or "新会话")
-        self.save(session)
-        return session
+        with self._lock:
+            user_dir = self._user_dir(user_id)
+            user_dir.mkdir(parents=True, exist_ok=True)
+            if session_id is None:
+                session_id = f"sess_{uuid.uuid4().hex[:10]}"
+            else:
+                self._check_id(session_id, "session_id")
+                if (user_dir / f"{session_id}.json").exists():
+                    raise SessionStorageError(f"会话 '{session_id}' 已存在")
+            session = Session(id=session_id, user_id=user_id, title=title.strip() or "新会话")
+            self.save(session)
+            return session
 
     def get(self, user_id: str, session_id: str) -> Session:
         """按 user_id + session_id 取会话；不存在或不属于该用户都抛 SessionNotFoundError。"""
@@ -118,67 +122,71 @@ class SessionStore:
             key = (self._check_id(user_id, "user_id"), self._check_id(session_id, "session_id"))
         except ValueError as exc:
             raise SessionNotFoundError(f"会话不存在: {session_id}") from exc
-        cached = self._cache.get(key)
-        if cached is not None:
-            return cached
+        with self._lock:
+            cached = self._cache.get(key)
+            if cached is not None:
+                return cached
 
-        path = self._path(user_id, session_id)
-        if not path.is_file():
-            raise SessionNotFoundError(f"会话不存在或无权访问: {session_id}")
-        try:
-            data = json.loads(path.read_text(encoding="utf-8"))
-            session = Session.from_dict(data)
-        except (OSError, ValueError, KeyError, TypeError) as exc:
-            raise SessionStorageError(f"会话文件损坏: {path.name}: {exc}") from exc
-        if session.user_id != user_id or session.id != session_id:
-            raise SessionStorageError(f"会话文件内容与路径不一致: {path.name}")
-        self._cache[key] = session
-        return session
+            path = self._path(user_id, session_id)
+            if not path.is_file():
+                raise SessionNotFoundError(f"会话不存在或无权访问: {session_id}")
+            try:
+                data = json.loads(path.read_text(encoding="utf-8"))
+                session = Session.from_dict(data)
+            except (OSError, ValueError, KeyError, TypeError) as exc:
+                raise SessionStorageError(f"会话文件损坏: {path.name}: {exc}") from exc
+            if session.user_id != user_id or session.id != session_id:
+                raise SessionStorageError(f"会话文件内容与路径不一致: {path.name}")
+            self._cache[key] = session
+            return session
 
     def list(self, user_id: str) -> list[SessionMeta]:
         """列出某个用户的全部会话，按最近更新时间倒序。损坏的文件跳过并记录 warning 由调用方决定。"""
-        user_dir = self._user_dir(user_id)
-        if not user_dir.is_dir():
-            return []
-        metas: list[SessionMeta] = []
-        for path in user_dir.glob("*.json"):
-            try:
-                data = json.loads(path.read_text(encoding="utf-8"))
-                metas.append(
-                    SessionMeta(
-                        id=str(data["id"]),
-                        user_id=str(data["user_id"]),
-                        title=str(data.get("title") or "新会话"),
-                        created_at=str(data.get("created_at") or ""),
-                        updated_at=str(data.get("updated_at") or ""),
-                        message_count=len(data.get("messages", [])),
+        with self._lock:
+            user_dir = self._user_dir(user_id)
+            if not user_dir.is_dir():
+                return []
+            metas: list[SessionMeta] = []
+            for path in user_dir.glob("*.json"):
+                try:
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                    metas.append(
+                        SessionMeta(
+                            id=str(data["id"]),
+                            user_id=str(data["user_id"]),
+                            title=str(data.get("title") or "新会话"),
+                            created_at=str(data.get("created_at") or ""),
+                            updated_at=str(data.get("updated_at") or ""),
+                            message_count=len(data.get("messages", [])),
+                        )
                     )
-                )
-            except (OSError, ValueError, KeyError, TypeError):
-                continue
-        metas.sort(key=lambda m: m.updated_at, reverse=True)
-        return metas
+                except (OSError, ValueError, KeyError, TypeError):
+                    continue
+            metas.sort(key=lambda m: m.updated_at, reverse=True)
+            return metas
 
     def save(self, session: Session) -> None:
-        path = self._path(session.user_id, session.id)
-        path.parent.mkdir(parents=True, exist_ok=True)
-        session.updated_at = now_iso()
-        tmp_path = path.with_suffix(f".json.{uuid.uuid4().hex[:6]}.tmp")
-        try:
-            payload = json.dumps(session.to_dict(), ensure_ascii=False, indent=2)
-            tmp_path.write_text(payload, encoding="utf-8")
-            os.replace(tmp_path, path)
-        except OSError as exc:
+        with self._lock:
+            path = self._path(session.user_id, session.id)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            session.updated_at = now_iso()
+            tmp_path = path.with_suffix(f".json.{uuid.uuid4().hex[:6]}.tmp")
             try:
-                if tmp_path.exists():
-                    tmp_path.unlink()
-            except OSError:
-                pass
-            raise SessionStorageError(f"保存会话失败: {exc}") from exc
-        self._cache[(session.user_id, session.id)] = session
+                payload = json.dumps(session.to_dict(), ensure_ascii=False, indent=2)
+                tmp_path.write_text(payload, encoding="utf-8")
+                os.replace(tmp_path, path)
+            except OSError as exc:
+                try:
+                    if tmp_path.exists():
+                        tmp_path.unlink()
+                except OSError:
+                    pass
+                raise SessionStorageError(f"保存会话失败: {exc}") from exc
+            self._cache[(session.user_id, session.id)] = session
 
     def delete(self, user_id: str, session_id: str) -> None:
-        path = self._path(user_id, session_id)
-        self._cache.pop((user_id, session_id), None)
-        if path.is_file():
-            path.unlink()
+        with self._lock:
+            path = self._path(user_id, session_id)
+            self._cache.pop((user_id, session_id), None)
+            if path.is_file():
+                path.unlink()

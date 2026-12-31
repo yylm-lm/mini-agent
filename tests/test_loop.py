@@ -139,6 +139,60 @@ class LoopErrorHandlingTest(AgentTestCase):
         self.assertTrue(self.llm.calls[1][-1]["content"].startswith("[protocol_error]"))
         self.assertEqual(len(self.tracer.events_of_type("parse_error")), 1)
 
+    def test_correction_message_echoes_previous_raw_output(self) -> None:
+        self.make_runtime(["这不是JSON但包含关键内容XYZ", final("好了")])
+        session = self.new_session()
+        result = self.runtime.run_turn(session, "你好")
+
+        self.assertEqual(result.status, "completed")
+        correction = self.llm.calls[1][-1]["content"]
+        self.assertTrue(correction.startswith("[protocol_error]"))
+        self.assertIn("这不是JSON但包含关键内容XYZ", correction)
+        self.assertIn("无法解析", correction)
+
+    def test_duplicate_tool_call_ids_are_regenerated(self) -> None:
+        raw = json.dumps(
+            {
+                "tool_calls": [
+                    {"id": "dup", "name": "calculator", "arguments": {"expression": "1+1"}},
+                    {"id": "dup", "name": "calculator", "arguments": {"expression": "2+2"}},
+                ]
+            },
+            ensure_ascii=False,
+        )
+        self.make_runtime([raw, final("ok")])
+        session = self.new_session()
+        result = self.runtime.run_turn(session, "算两次")
+
+        ids = [event.call_id for event in result.tool_events]
+        self.assertEqual(len(ids), 2)
+        self.assertEqual(len(set(ids)), 2)
+        self.assertTrue(all(call_id.startswith("call_") for call_id in ids))
+        # 会话历史里的 tool_call_id 与事件一致
+        self.assertEqual([m.tool_call_id for m in session.messages if m.role == "tool"], ids)
+
+    def test_auto_title_from_first_user_message(self) -> None:
+        self.make_runtime([final("好的")])
+        session = self.store.create("alice")  # 默认标题「新会话」
+        self.runtime.run_turn(session, "帮我规划一下这周的学习安排和目标")
+
+        self.assertNotEqual(session.title, "新会话")
+        self.assertTrue(session.title.startswith("帮我规划"))
+        self.assertEqual(self.store.get("alice", session.id).title, session.title)
+
+    def test_custom_title_not_overwritten(self) -> None:
+        self.make_runtime([final("好的")])
+        session = self.new_session("alice", "我的自定义标题")
+        self.runtime.run_turn(session, "你好")
+        self.assertEqual(session.title, "我的自定义标题")
+
+    def test_long_first_message_title_is_clipped(self) -> None:
+        self.make_runtime([final("好的")])
+        session = self.store.create("alice")
+        self.runtime.run_turn(session, "这是一个非常非常非常非常非常非常非常长的第一句话用来测试标题截断")
+        self.assertLessEqual(len(session.title), 25)
+        self.assertTrue(session.title.endswith("…"))
+
     def test_parse_error_exhausted_returns_fallback(self) -> None:
         self.make_runtime(["bad-1", "bad-2", "bad-3"], config=self._fast_config(max_parse_retries=2))
         session = self.new_session()

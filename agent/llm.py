@@ -117,6 +117,7 @@ class OpenAICompatibleLLM(LLMClient):
             data = json.loads(body)
             message = data["choices"][0]["message"]
             content = message.get("content")
+            reasoning = message.get("reasoning_content")
         except (ValueError, KeyError, IndexError, TypeError) as exc:
             raise LLMError(f"LLM 响应格式异常: {body[:200]}", retryable=True) from exc
 
@@ -127,6 +128,10 @@ class OpenAICompatibleLLM(LLMClient):
             )
         if not isinstance(content, str) or not content.strip():
             raise LLMError("LLM 返回了空内容", retryable=True)
+        # 推理模型（如 deepseek-reasoner）会把思考过程放在 reasoning_content，
+        # 这里统一包装成 <think>...</think>，由 protocol.parse_llm_output 提取为 thought
+        if isinstance(reasoning, str) and reasoning.strip():
+            return f"<think>{reasoning.strip()}</think>\n{content}"
         return content
 
 
